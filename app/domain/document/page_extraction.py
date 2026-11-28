@@ -2,6 +2,7 @@
 
 import calendar
 import re
+import unicodedata
 from datetime import date, timedelta
 from enum import StrEnum
 from typing import Self
@@ -19,6 +20,8 @@ _THOUSANDS_NUMBER = re.compile(r"-?\d{1,3}(?:,\d{3})+(?:\.\d+)?", re.ASCII)
 # 참고범위 구분자: 물결과 하이픈·대시류. 원문 대조 전에 모두 ~로 바꾼다.
 _RANGE_SEPARATORS = re.compile(r"[~～∼〜\-‐‑–—−－]")
 _WHITESPACE = re.compile(r"\s+")
+# 검사값 원문의 부등호·범위 표현. NFKC로 전각(＜ ＞)을 반각으로 바꾼 뒤 찾는다.
+_INEQUALITY = re.compile(r"[<>≤≥]|미만|이하|이상|초과")
 
 # 주민등록번호·외국인등록번호: 앞 6자리, 구분자(없을 수도 있음), 뒤 7자리.
 # 구분자는 공백과 하이픈·대시류(- ‐ ‑ – — − －)를 합쳐 3글자까지다.
@@ -152,14 +155,20 @@ def normalize_item(item: ExtractedItem, raw_text: str) -> tuple[ExtractedItem, l
 def _normalize_lab_value(item: ExtractedItem, raw_text: str) -> tuple[ExtractedItem, list[str]]:
     issues: list[str] = []
     # 노션 FC-08-02: normalizedValue는 숫자나 null이다. 숫자가 아닌 글자는 넣지 않는다.
-    number = next(
-        (
-            parsed
-            for candidate in (item.normalized_value, item.raw_value)
-            if (parsed := _parse_number(candidate)) is not None
-        ),
-        None,
+    # 원문이 "<0.1"처럼 범위를 말하면 모델이 "0.1"로 정리했어도 정확한 수가 아니어서 비운다.
+    has_inequality = item.raw_value is not None and bool(
+        _INEQUALITY.search(unicodedata.normalize("NFKC", item.raw_value))
     )
+    number = None
+    if not has_inequality:
+        number = next(
+            (
+                parsed
+                for candidate in (item.normalized_value, item.raw_value)
+                if (parsed := _parse_number(candidate)) is not None
+            ),
+            None,
+        )
     if number is None:
         issues.append("LAB_VALUE_NOT_NUMERIC")
     reference_range = item.reference_range
@@ -197,7 +206,8 @@ def _range_in_source(reference_range: str, raw_text: str, source_text: str) -> b
 
 
 def _canonical_range(text: str) -> str:
-    return _WHITESPACE.sub("", _RANGE_SEPARATORS.sub("~", text))
+    # 전각 숫자·기호("１２．０～１６．０")를 반각으로 맞춘 뒤 구분자와 공백을 통일한다.
+    return _WHITESPACE.sub("", _RANGE_SEPARATORS.sub("~", unicodedata.normalize("NFKC", text)))
 
 
 def _normalize_medication(item: ExtractedItem) -> tuple[ExtractedItem, list[str]]:
@@ -220,11 +230,13 @@ def normalize_schedule(
     base_date는 진료일(visits.visited_on)이다. DATE라 시간대 변환이 없다. 나중에 "오늘"을
     기준일로 쓰게 되면 Asia/Seoul 날짜로 구해야 한다.
     모델이 채운 normalized_value는 연도를 추측했을 수 있어 쓰지 않고 raw_value에서 다시 구한다.
+    raw_value가 비어 있으면 근거 원문(source_text)에서 구한다.
     시간은 버리고 raw_value에만 남는다. SCHEDULE이 아닌 항목은 그대로 반환한다.
     """
     if item.item_type is not ExtractedItemType.SCHEDULE:
         return item, []
-    resolved, issues = _resolve_schedule_date(item.raw_value, base_date)
+    text = item.raw_value if item.raw_value and item.raw_value.strip() else item.source_text
+    resolved, issues = _resolve_schedule_date(text, base_date)
     return item.model_copy(update={"normalized_value": resolved}), issues
 
 
@@ -237,19 +249,21 @@ _FULL_DATE = re.compile(
     re.ASCII,
 )
 _MONTH_DAY = re.compile(r"(?<!\d)(\d{1,2})\s*월\s*(\d{1,2})\s*일", re.ASCII)
+# 상대 날짜 바로 뒤에 더 구체적인 때를 말하는 말이 오면 받지 않는다. "다음 달 말", "다음 주말",
+# "3주 후 월요일", "다음 달 5일"을 기준일 + 1개월·7일·21일로 바꾸면 틀린 날짜가 된다.
+# "초"를 막으므로 "2주 후 초진"처럼 이어진 낱말도 실패로 센다(틀린 날짜보다 실패가 낫다).
+_NO_FINER_TIME = r"(?!\s*(?:\d|말|초|중순|상순|하순|주말|평일|[월화수목금토일]요일))"
 # 주일을 주보다 먼저 둬야 "1주일 후"가 주일로 읽힌다. N은 1 이상이다.
 # 앞에 숫자·소수점·범위 기호가 붙으면 받지 않는다. "2~3주 후", "2.5주 후"를 3주·5주로 읽지 않는다.
-_RELATIVE = re.compile(r"(?<![\d.~∼〜\-–—])([1-9]\d*)\s*(주일|일|주|개월)\s*(?:후|뒤)", re.ASCII)
-# "다다음 주", "다음 주 화요일", "다음 달 5일"은 더 정확한 날짜를 말하는 다른 표현이라 받지 않는다.
-_NEXT = re.compile(r"(?<!다)다음\s*(주|달)(?!\s*(?:\d|[월화수목금토일]요일))")
+_RELATIVE = re.compile(
+    rf"(?<![\d.~∼〜\-–—])([1-9]\d*)\s*(주일|일|주|개월)\s*(?:후|뒤){_NO_FINER_TIME}", re.ASCII
+)
+# "다다음 주"는 받지 않는다.
+_NEXT = re.compile(rf"(?<!다)다음\s*(주|달){_NO_FINER_TIME}")
 
 
-def _resolve_schedule_date(
-    text: str | None, base_date: date | None
-) -> tuple[str | None, list[str]]:
+def _resolve_schedule_date(text: str, base_date: date | None) -> tuple[str | None, list[str]]:
     """지원하는 표현이 정확히 하나일 때만 날짜로 바꾼다. 아니면 (None, [실패 코드])다."""
-    if text is None:
-        return None, [_SCHEDULE_UNRESOLVED]
     full_dates = list(_FULL_DATE.finditer(text))
     # 연월일 날짜 안의 "11월 3일"을 월일 날짜로 다시 세지 않게 지운 뒤 나머지를 찾는다.
     rest = _FULL_DATE.sub(" ", text)

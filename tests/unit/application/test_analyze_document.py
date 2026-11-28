@@ -321,10 +321,7 @@ def test_no_item_issues_saves_no_error_message() -> None:
 
 
 def test_item_issues_are_summed_into_error_message() -> None:
-    """성공한 페이지들의 이유 코드를 더해 코드 이름 순서로 error_message에 넘긴다.
-
-    항목을 버려도 문서 상태 규칙은 그대로다(모든 페이지 성공이면 READY).
-    """
+    """성공한 페이지들의 이유 코드를 더해 코드 이름 순서로 error_message에 넘긴다."""
     repository = FakeRepository()
     extractor = FakeExtractor(
         issue_counts={
@@ -333,10 +330,76 @@ def test_item_issues_are_summed_into_error_message() -> None:
         }
     )
 
-    result = run(repository, extractor=extractor)
+    run(repository, extractor=extractor)
 
     assert repository.saved_error_message == "DROPPED_ENUM=1,DROPPED_MISSING=3"
+
+
+def test_some_items_dropped_marks_needs_review() -> None:
+    """모든 페이지가 성공해도 한 페이지에서 항목을 버렸으면 NEEDS_REVIEW다. 남은 항목은 저장한다."""
+    repository = FakeRepository()
+    extractor = FakeExtractor(issue_counts={2: {"DROPPED_ENUM": 1}})
+
+    result = run(repository, extractor=extractor)
+
+    assert repository.calls[-1] == (
+        "save_result",
+        DocumentStatus.NEEDS_REVIEW,
+        {1: EXTRACTION, 2: EXTRACTION, 3: EXTRACTION},
+        "fake-model",
+    )
+    assert result.document_status is DocumentStatus.NEEDS_REVIEW
+
+
+def test_all_items_dropped_with_text_marks_needs_review_not_failed() -> None:
+    """모든 페이지에서 항목을 전부 버려도 원문이 있으면 FAILED가 아니라 NEEDS_REVIEW다."""
+    repository = FakeRepository()
+    no_items = replace(RESULT, extraction=EXTRACTION.model_copy(update={"items": []}))
+    extractor = FakeExtractor(
+        result=no_items, issue_counts={page_no: {"DROPPED_MISSING": 2} for page_no in (1, 2, 3)}
+    )
+
+    result = run(repository, extractor=extractor)
+
+    status, extractions = repository.calls[-1][1], repository.calls[-1][2]
+    assert status is DocumentStatus.NEEDS_REVIEW
+    assert all(e.items == [] and e.has_text for e in extractions.values())
+    assert "mark_failed" not in repository.call_names()
+    assert result.document_status is DocumentStatus.NEEDS_REVIEW
+    assert repository.saved_error_message == "DROPPED_MISSING=6"
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "LAB_VALUE_NOT_NUMERIC",
+        "REFERENCE_RANGE_NOT_IN_SOURCE",
+        "MEDICATION_DOSAGE_MISSING",
+        "SCHEDULE_DATE_UNRESOLVED",
+        "SCHEDULE_YEAR_INFERRED",
+        "DOCUMENT_TYPE_INVALID",
+    ],
+)
+def test_normalization_issues_only_keep_ready(code: str) -> None:
+    """정규화 실패와 문서 종류 오류만 있으면 항목이 남아 있어 READY다. 코드는 기록한다."""
+    repository = FakeRepository()
+    extractor = FakeExtractor(issue_counts={1: {code: 2}})
+
+    result = run(repository, extractor=extractor)
+
     assert result.document_status is DocumentStatus.READY
+    assert repository.saved_error_message == f"{code}=2"
+
+
+def test_schedule_failure_from_use_case_keeps_ready() -> None:
+    """유스케이스가 센 일정 환산 실패도 문서 상태를 바꾸지 않는다."""
+    repository = FakeRepository(target=replace(TARGET, visited_on=None))
+    extractor = FakeExtractor(result=schedule_result("2주 후"))
+
+    result = run(repository, extractor=extractor)
+
+    assert result.document_status is DocumentStatus.READY
+    assert repository.saved_error_message == "SCHEDULE_DATE_UNRESOLVED=3"
 
 
 def test_issues_on_failed_page_are_not_counted() -> None:
@@ -347,9 +410,10 @@ def test_issues_on_failed_page_are_not_counted() -> None:
         issue_counts={1: {"DROPPED_MISSING": 1}, 2: {"DROPPED_ENUM": 5}},
     )
 
-    run(repository, extractor=extractor)
+    result = run(repository, extractor=extractor)
 
     assert repository.saved_error_message == "DROPPED_MISSING=1"
+    assert result.document_status is DocumentStatus.NEEDS_REVIEW
 
 
 def schedule_result(*raw_values: str) -> PageExtractionResult:

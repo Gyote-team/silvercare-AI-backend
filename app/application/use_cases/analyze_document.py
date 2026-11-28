@@ -39,6 +39,8 @@ from app.pipelines.documents.steps.save_rendered_pages import save_rendered_page
 logger = logging.getLogger(__name__)
 
 _UNEXPECTED_DETAIL_CODE = "UNEXPECTED_ERROR"
+# 검증에서 항목을 버린 이유 코드의 앞부분. 추출기가 DROPPED_MISSING처럼 붙인다.
+_DROPPED_PREFIX = "DROPPED_"
 
 # 저장소 예외 → (error_message에 넣는 세부 코드, retryable).
 # FC-15에 저장 실패 전용 값이 없어 모두 OBJECT_FETCH_FAILED / OBJECT_FETCH로 기록한다.
@@ -206,7 +208,16 @@ def _record_outcomes(
         return _record_failure(repository, target, started_at, failure)
 
     usages = tuple(result.usage for result in succeeded.values())
-    status = DocumentStatus.READY if len(succeeded) == page_count else DocumentStatus.NEEDS_REVIEW
+    # 성공한 페이지에서 버린 항목이 있으면 사람이 확인해야 한다(노션 FC-08-02 일부 실패).
+    # 항목을 전부 버려도 원문은 남아 청킹할 수 있으므로 FAILED가 아니라 NEEDS_REVIEW다.
+    # 정규화 실패와 DOCUMENT_TYPE_INVALID는 항목이 남아 있어 상태에 넣지 않는다.
+    dropped_items = any(
+        code.startswith(_DROPPED_PREFIX) and count > 0
+        for result in succeeded.values()
+        for code, count in result.issue_counts.items()
+    )
+    all_pages_clean = len(succeeded) == page_count and not dropped_items
+    status = DocumentStatus.READY if all_pages_clean else DocumentStatus.NEEDS_REVIEW
     issue_counts: Counter[str] = Counter()
     extractions: dict[int, PageExtraction] = {}
     for page_no, result in succeeded.items():

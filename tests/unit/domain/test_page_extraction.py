@@ -294,6 +294,45 @@ def test_lab_value_not_numeric_keeps_raw_value_only(
 
 
 @pytest.mark.parametrize(
+    ("normalized_value", "raw_value"),
+    [
+        ("0.1", "<0.1"),
+        ("0.1", "< 0.1"),
+        ("500", ">500"),
+        ("0.1", "≤0.1"),
+        ("90", "≥90"),
+        ("0.1", "＜0.1"),
+        ("0.1", "0.1 미만"),
+        ("0.1", "0.1이하"),
+        ("90", "90 이상"),
+        ("500", "500 초과"),
+    ],
+)
+def test_lab_value_with_inequality_is_not_numeric(normalized_value: str, raw_value: str) -> None:
+    """원문에 부등호·미만·이상 등이 있으면 모델이 숫자만 남겼어도 숫자로 저장하지 않는다."""
+    item, issues = normalize(normalized_value=normalized_value, raw_value=raw_value)
+
+    assert (item.normalized_value, item.raw_value) == (None, raw_value)
+    assert issues == ["LAB_VALUE_NOT_NUMERIC"]
+
+
+@pytest.mark.parametrize(
+    ("reference_range", "raw_text"),
+    [
+        ("12.0-16.0", "혈색소 13.5 １２．０～１６．０"),
+        ("１２．０－１６．０", "혈색소 13.5 12.0 ~ 16.0"),
+        ("12.0-16.0", "혈색소 13.5 １２.０ － １６.０"),
+    ],
+)
+def test_full_width_reference_range_matches(reference_range: str, raw_text: str) -> None:
+    """전각 숫자·기호는 NFKC로 맞춰 대조한다. 저장값은 VLM이 준 표기 그대로다."""
+    item, issues = normalize(raw_text=raw_text, reference_range=reference_range)
+
+    assert item.reference_range == reference_range
+    assert issues == []
+
+
+@pytest.mark.parametrize(
     "reference_range",
     ["12.0-16.0", "12.0 ~ 16.0", "12.0–16.0", "12.0—16.0", "12.0∼16.0", "4.0-10.0", "-2.0~2.0"],
 )
@@ -399,7 +438,9 @@ BASE_DATE = date(2026, 11, 28)
 
 
 def schedule(
-    raw_value: str | None, base_date: date | None = BASE_DATE
+    raw_value: str | None,
+    base_date: date | None = BASE_DATE,
+    source_text: str = "합성 일정 안내",
 ) -> tuple[ExtractedItem, list[str]]:
     """합성 일정 항목을 만들어 날짜를 환산한다. 모델이 넣은 normalized_value는 틀리게 둔다."""
     item = ExtractedItem.model_validate(
@@ -408,6 +449,7 @@ def schedule(
             raw_value=raw_value,
             normalized_value="1999-01-01",
             reference_range=None,
+            source_text=source_text,
         )
     )
     return normalize_schedule(item, base_date)
@@ -421,6 +463,9 @@ def schedule(
         ("14일후 재진", "2026-12-12"),
         ("2주 후", "2026-12-12"),
         ("2 주 뒤 외래", "2026-12-12"),
+        ("2주 후 외래", "2026-12-12"),
+        ("2주 후 오전 10시", "2026-12-12"),
+        ("다음 달 외래 예약", "2026-12-28"),
         ("1주일 후", "2026-12-05"),
         ("2주일 뒤", "2026-12-12"),
         ("1개월 후", "2026-12-28"),
@@ -527,6 +572,18 @@ def test_absolute_date_without_base_date_is_resolved(raw_value: str) -> None:
         "다음 달 5일",
         "다음 주 또는 다음 달",
         "2주 후 또는 3주 후",
+        "다음 주말",
+        "다음주말",
+        "다음 달 말",
+        "다음 달 초",
+        "다음 달 중순",
+        "다음 달 하순",
+        "다음 주 평일",
+        "3주 후 월요일",
+        "2주 후 금요일 오전",
+        "1개월 뒤 말",
+        "2주 후 10시",
+        "1주일 후 일요일",
         "2026.12.03 또는 2주 후",
         "2026.12.01~2026.12.03",
         "26.12.03",
@@ -542,6 +599,23 @@ def test_unsupported_schedule_expression_fails(raw_value: str | None) -> None:
 
     assert (item.normalized_value, item.raw_value) == (None, raw_value)
     assert issues == ["SCHEDULE_DATE_UNRESOLVED"]
+
+
+@pytest.mark.parametrize("raw_value", [None, "", "   "])
+def test_schedule_without_raw_value_uses_source_text(raw_value: str | None) -> None:
+    """raw_value가 비어 있으면 근거 원문에서 날짜를 구한다. raw_value는 그대로 둔다."""
+    item, issues = schedule(raw_value, source_text="다음 진료 2026.12.03 오전")
+
+    assert (item.normalized_value, item.raw_value) == ("2026-12-03", raw_value)
+    assert issues == []
+
+
+def test_schedule_prefers_raw_value_over_source_text() -> None:
+    """raw_value가 있으면 근거 원문의 다른 날짜는 보지 않는다."""
+    item, issues = schedule("2주 후", source_text="2026.11.28 진료, 2주 후 재진")
+
+    assert item.normalized_value == "2026-12-12"
+    assert issues == []
 
 
 @pytest.mark.parametrize("item_type", ["LAB_VALUE", "MEDICATION", "DIAGNOSIS_TEXT", "OTHER"])
