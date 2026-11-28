@@ -1,6 +1,7 @@
 """문서 분석 유스케이스 단위 테스트. 저장소, 스토리지, VLM 포트는 가짜로 대신한다."""
 
 from collections.abc import Collection, Mapping, Sequence
+from dataclasses import replace
 from datetime import datetime
 from typing import Any
 from uuid import UUID
@@ -125,9 +126,11 @@ class FakeExtractor:
         self,
         errors: Mapping[int, Exception] | None = None,
         blank_page_nos: Collection[int] = (),
+        issue_counts: Mapping[int, Mapping[str, int]] | None = None,
     ) -> None:
         self.errors = errors or {}
         self.blank_page_nos = blank_page_nos
+        self.issue_counts = issue_counts or {}
         self.requested_page_nos: list[int] = []
 
     def extract_page(self, page: PageImage) -> PageExtractionResult:
@@ -135,7 +138,10 @@ class FakeExtractor:
         self.requested_page_nos.append(page.page_no)
         if page.page_no in self.errors:
             raise self.errors[page.page_no]
-        return BLANK_RESULT if page.page_no in self.blank_page_nos else RESULT
+        result = BLANK_RESULT if page.page_no in self.blank_page_nos else RESULT
+        if page.page_no in self.issue_counts:
+            return replace(result, issue_counts=self.issue_counts[page.page_no])
+        return result
 
 
 class FakeRepository:
@@ -151,6 +157,7 @@ class FakeRepository:
         self.started = started
         self.mark_failed_error = mark_failed_error
         self.calls: list[tuple] = []
+        self.saved_error_message: str | None = None
         self.started_at: datetime | None = None
         self.started_at_mismatches: list[str] = []
 
@@ -179,10 +186,13 @@ class FakeRepository:
         extractions_by_page_no: Mapping[int, PageExtraction],
         model_version: str | None,
         completed_at: datetime,
+        *,
+        error_message: str | None = None,
     ) -> bool:
         """받은 상태, 페이지별 추출 결과, 모델 이름을 기록한다. 시작 시각이 다르면 따로 기록한다."""
         if started_at != self.started_at:
             self.started_at_mismatches.append("save_result")
+        self.saved_error_message = error_message
         self.calls.append(
             ("save_result", document_status, dict(extractions_by_page_no), model_version)
         )
@@ -297,6 +307,47 @@ def test_blank_page_counts_as_success() -> None:
         "fake-model",
     )
     assert result.document_status is DocumentStatus.READY
+
+
+def test_no_item_issues_saves_no_error_message() -> None:
+    """버리거나 고친 항목이 없으면 error_message는 None이다."""
+    repository = FakeRepository()
+
+    run(repository)
+
+    assert repository.saved_error_message is None
+
+
+def test_item_issues_are_summed_into_error_message() -> None:
+    """성공한 페이지들의 이유 코드를 더해 코드 이름 순서로 error_message에 넘긴다.
+
+    항목을 버려도 문서 상태 규칙은 그대로다(모든 페이지 성공이면 READY).
+    """
+    repository = FakeRepository()
+    extractor = FakeExtractor(
+        issue_counts={
+            1: {"DROPPED_MISSING": 1},
+            3: {"DROPPED_MISSING": 2, "DROPPED_ENUM": 1},
+        }
+    )
+
+    result = run(repository, extractor=extractor)
+
+    assert repository.saved_error_message == "DROPPED_ENUM=1,DROPPED_MISSING=3"
+    assert result.document_status is DocumentStatus.READY
+
+
+def test_issues_on_failed_page_are_not_counted() -> None:
+    """실패한 페이지는 결과가 없어 이유 코드도 더하지 않는다."""
+    repository = FakeRepository()
+    extractor = FakeExtractor(
+        errors={2: extraction_error(PageExtractionErrorCode.TIMEOUT)},
+        issue_counts={1: {"DROPPED_MISSING": 1}, 2: {"DROPPED_ENUM": 5}},
+    )
+
+    run(repository, extractor=extractor)
+
+    assert repository.saved_error_message == "DROPPED_MISSING=1"
 
 
 def test_all_pages_fail_marks_failed_with_first_failure() -> None:

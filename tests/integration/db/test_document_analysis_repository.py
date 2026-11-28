@@ -292,6 +292,28 @@ def test_save_result_stores_items_and_final_status(
     ]
 
 
+def test_save_result_stores_item_issue_summary(
+    db_session: Session, repository: SqlAlchemyDocumentAnalysisRepository, target: AnalysisTarget
+) -> None:
+    """버린 항목 요약은 성공한 분석의 error_message에 남고, 실패 기록 컬럼은 비어 있다."""
+    repository.mark_started(target, STARTED_AT)
+
+    repository.save_result(
+        target,
+        STARTED_AT,
+        DocumentStatus.READY,
+        {1: make_extraction(make_item("a"))},
+        "fake-model",
+        COMPLETED_AT,
+        error_message="DROPPED_MISSING=2",
+    )
+
+    analysis = fetch_analysis(db_session, target.analysis_id)
+    assert analysis.status == AnalysisStatus.SUCCEEDED
+    assert analysis.error_message == "DROPPED_MISSING=2"
+    assert (analysis.error_code, analysis.failed_step) == (None, None)
+
+
 def test_page_missing_from_result_is_failed_without_text(
     db_session: Session, repository: SqlAlchemyDocumentAnalysisRepository, target: AnalysisTarget
 ) -> None:

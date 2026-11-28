@@ -4,6 +4,7 @@
 """
 
 import logging
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -205,6 +206,11 @@ def _record_outcomes(
 
     usages = tuple(result.usage for result in succeeded.values())
     status = DocumentStatus.READY if len(succeeded) == page_count else DocumentStatus.NEEDS_REVIEW
+    issue_counts: Counter[str] = Counter()
+    for result in succeeded.values():
+        issue_counts.update(result.issue_counts)
+    # 예: "DROPPED_MISSING=1,DROPPED_STRING_TOO_LONG=2". 원문 없이 코드와 개수만 남긴다.
+    issues = ",".join(f"{code}={count}" for code, count in sorted(issue_counts.items())) or None
     saved = repository.save_result(
         target,
         started_at,
@@ -212,14 +218,16 @@ def _record_outcomes(
         {page_no: result.extraction for page_no, result in succeeded.items()},
         usages[0].model_name,
         datetime.now(UTC),
+        error_message=issues,
     )
     logger.info(
-        "분석 완료: document_id=%s, analysis_id=%s, status=%s, pages=%d/%d",
+        "분석 완료: document_id=%s, analysis_id=%s, status=%s, pages=%d/%d, issues=%s",
         target.document_id,
         target.analysis_id,
         status if saved else None,
         len(succeeded),
         page_count,
+        issues,
     )
     return DocumentAnalysisResult(document_status=status if saved else None, usages=usages)
 

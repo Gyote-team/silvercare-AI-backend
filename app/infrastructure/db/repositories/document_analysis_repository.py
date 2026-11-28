@@ -127,6 +127,8 @@ class SqlAlchemyDocumentAnalysisRepository:
         extractions_by_page_no: Mapping[int, PageExtraction],
         model_version: str | None,
         completed_at: datetime,
+        *,
+        error_message: str | None = None,
     ) -> bool:
         """추출 항목 교체, 페이지 원문 기록, 분석과 문서 상태 변경을 한 트랜잭션으로 묶는다.
 
@@ -185,6 +187,7 @@ class SqlAlchemyDocumentAnalysisRepository:
                 status=AnalysisStatus.SUCCEEDED,
                 completed_at=completed_at,
                 model_version=model_version,
+                error_message=error_message,
             )
             return True
 

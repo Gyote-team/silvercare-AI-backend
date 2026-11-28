@@ -48,8 +48,12 @@ class DocumentAnalysisRepository(Protocol):
         extractions_by_page_no: Mapping[int, PageExtraction],
         model_version: str | None,
         completed_at: datetime,
+        *,
+        error_message: str | None = None,
     ) -> bool:
         """이 분석의 추출 항목을 새 항목으로 바꾸고, 분석을 SUCCEEDED, 문서를 받은 상태로 바꾼다.
+
+        error_message는 검증에서 버리거나 고친 항목의 이유 코드별 개수다. 없으면 None이다.
 
         extractions_by_page_no에는 추출에 성공한 페이지만 담는다. 그 페이지는 원문과 함께
         SUCCEEDED(글자가 없으면 원문 없이 SKIPPED)로, 나머지 페이지는 원문 없이 FAILED로 기록한다.
