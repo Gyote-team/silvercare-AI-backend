@@ -8,18 +8,27 @@ from fastapi import FastAPI
 from app.api.error_handlers import register_error_handlers
 from app.api.internal.v1.ai_result_document_router import router as ai_result_document_router
 from app.api.internal.v1.chat_classification_router import router as chat_classification_router
+from app.api.internal.v1.comparison_router import router as comparison_router
 from app.api.internal.v1.document_analysis_router import router as document_analysis_router
 from app.api.internal.v1.operation_router import router as operation_router
 from app.api.internal.v1.previsit_summary_router import router as previsit_summary_router
 from app.application.use_cases.generate_result_document import GenerateResultDocumentUseCase
+from app.application.use_cases.match_comparison_tests import (
+    ComparisonQueryUseCase,
+    MatchComparisonTestsUseCase,
+)
 from app.application.use_cases.operation_status import (
     EvidenceInsufficiencyUseCase,
     OperationStatusUseCase,
     RetryOperationUseCase,
 )
 from app.core.config import get_settings
+from app.domain.operation.status import OperationType
 from app.infrastructure.db.repositories.chunk_evidence_retriever import (
     SqlAlchemyChunkEvidenceRetriever,
+)
+from app.infrastructure.db.repositories.comparison_repository import (
+    SqlAlchemyComparisonRepository,
 )
 from app.infrastructure.db.repositories.operation_repository import (
     SqlAlchemyOperationRepository,
@@ -27,6 +36,7 @@ from app.infrastructure.db.repositories.operation_repository import (
 from app.infrastructure.db.session import get_session_factory
 from app.infrastructure.providers.embedding.openai_text_embedder import create_text_embedder
 from app.infrastructure.providers.llm.openai_compatible_client import OpenAiCompatibleLlmClient
+from app.workers.comparison_retry_handler import ComparisonRetryHandler
 from app.workers.document_analysis_task import resume_unfinished_analyses
 from app.workers.retry_worker import run_once as run_retry_once
 
@@ -53,6 +63,17 @@ async def lifespan(app: FastAPI):
         operation_repository, settings.operation_max_retries
     )
     app.state.evidence_insufficiency_use_case = EvidenceInsufficiencyUseCase(operation_repository)
+    # 비교 매칭·단위 검증은 같은 저장소 하나를 공유한다.
+    comparison_repository = SqlAlchemyComparisonRepository(get_session_factory())
+    match_comparison_tests_use_case = MatchComparisonTestsUseCase(comparison_repository)
+    app.state.match_comparison_tests_use_case = match_comparison_tests_use_case
+    app.state.comparison_query_use_case = ComparisonQueryUseCase(comparison_repository)
+    # 비교는 방문에서 문서 범위를 다시 구할 수 있어 AI 쪽에서 스스로 재시작한다.
+    retry_handlers = {
+        OperationType.COMPARISON: ComparisonRetryHandler(
+            comparison_repository, match_comparison_tests_use_case
+        )
+    }
     # 문서 분석은 API 스레드풀과 나눠 전용 스레드에서 돌린다.
     executor = ThreadPoolExecutor(
         max_workers=settings.document_analysis_max_workers,
@@ -67,7 +88,7 @@ async def lifespan(app: FastAPI):
         executor.submit(
             run_retry_once,
             operation_repository,
-            {},
+            retry_handlers,
             batch_size=settings.operation_retry_batch_size,
         )
     try:
@@ -84,6 +105,7 @@ app = FastAPI(title="SilverCare AI Backend", lifespan=lifespan)
 register_error_handlers(app)
 app.include_router(ai_result_document_router)
 app.include_router(chat_classification_router)
+app.include_router(comparison_router)
 app.include_router(document_analysis_router)
 app.include_router(operation_router)
 app.include_router(previsit_summary_router)
