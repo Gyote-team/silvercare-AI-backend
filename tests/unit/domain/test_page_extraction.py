@@ -13,6 +13,7 @@ from app.domain.document.page_extraction import (
     PageExtraction,
     SourceBox,
     mask_resident_numbers,
+    normalize_item,
 )
 
 RAW_TEXT = "혈색소 13.5 g/dL\n다음 진료 2026-11-03"
@@ -232,3 +233,161 @@ def test_box_outside_page_becomes_none(x: int, y: int, width: int, height: int) 
     box = NormalizedBox(x=x, y=y, width=width, height=height)
 
     assert box.to_pixel_box(1240, 1754) is None
+
+
+# 정규화 테스트용 페이지 원문. 참고범위는 물결 구분자와 공백으로 적혀 있다.
+LAB_RAW_TEXT = "혈색소 13.5 g/dL 12.0 ~ 16.0\n백혈구 1,234 /uL 4.0–10.0\n기준 -2.0-2.0"
+
+
+def normalize(raw_text: str = LAB_RAW_TEXT, **overrides: Any) -> tuple[ExtractedItem, list[str]]:
+    """합성 항목을 만들어 정규화한다."""
+    return normalize_item(ExtractedItem.model_validate(make_item(**overrides)), raw_text)
+
+
+@pytest.mark.parametrize(
+    ("normalized_value", "raw_value", "expected"),
+    [
+        ("13.5", "13.5", "13.5"),
+        (" 13.5 ", "13.5", "13.5"),
+        ("1,234", "1,234", "1234"),
+        ("1,234.5", None, "1234.5"),
+        ("-0.3", "-0.3", "-0.3"),
+        ("7", "7", "7"),
+        (None, "13.5", "13.5"),
+        ("6.5 %", "6.5", "6.5"),
+    ],
+)
+def test_lab_value_becomes_number_string(
+    normalized_value: str | None, raw_value: str | None, expected: str
+) -> None:
+    """정리한 값이나 원본 값 중 먼저 숫자로 읽히는 것을 숫자 문자열로 저장한다."""
+    item, issues = normalize(normalized_value=normalized_value, raw_value=raw_value)
+
+    assert item.normalized_value == expected
+    assert issues == []
+
+
+@pytest.mark.parametrize(
+    ("normalized_value", "raw_value"),
+    [
+        ("6.5 %", "6.5 %"),
+        ("<0.1", "<0.1"),
+        ("1e3", "1e3"),
+        ("1,5", "1,5"),
+        ("음성", "음성"),
+        ("13.5 H", "13.5 H"),
+        ("", ""),
+        (None, None),
+    ],
+)
+def test_lab_value_not_numeric_keeps_raw_value_only(
+    normalized_value: str | None, raw_value: str | None
+) -> None:
+    """숫자로 읽히지 않으면 normalized_value를 비우고 raw_value는 그대로 두며 실패로 센다."""
+    item, issues = normalize(normalized_value=normalized_value, raw_value=raw_value)
+
+    assert item.normalized_value is None
+    assert item.raw_value == raw_value
+    assert issues == ["LAB_VALUE_NOT_NUMERIC"]
+
+
+@pytest.mark.parametrize(
+    "reference_range",
+    ["12.0-16.0", "12.0 ~ 16.0", "12.0–16.0", "12.0—16.0", "12.0∼16.0", "4.0-10.0", "-2.0~2.0"],
+)
+def test_reference_range_in_source_is_kept(reference_range: str) -> None:
+    """구분자와 공백을 통일하면 원문에 있는 범위는 VLM이 준 표기 그대로 남긴다."""
+    item, issues = normalize(reference_range=reference_range)
+
+    assert item.reference_range == reference_range
+    assert issues == []
+
+
+@pytest.mark.parametrize("reference_range", ["12.0-17.0", "3.5-5.0", "2.0-16.0x", " "])
+def test_reference_range_not_in_source_becomes_none(reference_range: str) -> None:
+    """원문에 없는 범위는 비우고 이유를 센다. 값은 그대로 저장한다."""
+    item, issues = normalize(reference_range=reference_range)
+
+    assert item.reference_range is None
+    assert item.normalized_value == "13.5"
+    assert issues == ["REFERENCE_RANGE_NOT_IN_SOURCE"]
+
+
+def test_missing_reference_range_is_not_counted() -> None:
+    """참고범위가 처음부터 없으면 NULL 그대로이고 이유 코드도 없다."""
+    item, issues = normalize(reference_range=None)
+
+    assert item.reference_range is None
+    assert issues == []
+
+
+def test_reference_range_found_in_source_text_only() -> None:
+    """페이지 원문에 빠졌어도 항목 근거 원문에 있으면 남긴다."""
+    item, issues = normalize(raw_text="혈색소", source_text="혈색소 13.5 12.0 ~ 16.0")
+
+    assert item.reference_range == "12.0-16.0"
+    assert issues == []
+
+
+def test_lab_value_can_fail_both_checks() -> None:
+    """숫자 변환과 참고범위 대조가 모두 실패하면 이유를 둘 다 센다."""
+    item, issues = normalize(normalized_value="<0.1", raw_value="<0.1", reference_range="0-0.5")
+
+    assert (item.normalized_value, item.reference_range, item.raw_value) == (None, None, "<0.1")
+    assert issues == ["LAB_VALUE_NOT_NUMERIC", "REFERENCE_RANGE_NOT_IN_SOURCE"]
+
+
+@pytest.mark.parametrize("normalized_value", ["1정 하루 3회 식후 30분", "하루 세 번 식후"])
+def test_medication_with_dosage_is_unchanged(normalized_value: str) -> None:
+    """VLM이 용법을 채워 보냈으면 숫자가 없어도 그대로 둔다."""
+    item, issues = normalize(
+        item_type="MEDICATION", raw_value="하루 세 번", normalized_value=normalized_value
+    )
+
+    assert item.normalized_value == normalized_value
+    assert item.raw_value == "하루 세 번"
+    assert issues == []
+
+
+@pytest.mark.parametrize("normalized_value", [None, "", "   "])
+def test_medication_without_dosage_keeps_raw_value_only(normalized_value: str | None) -> None:
+    """VLM이 용법을 비워 보냈으면 normalized_value를 비우고 raw_value만 남긴다."""
+    item, issues = normalize(
+        item_type="MEDICATION", raw_value="타이레놀정 500mg", normalized_value=normalized_value
+    )
+
+    assert (item.raw_value, item.normalized_value) == ("타이레놀정 500mg", None)
+    assert issues == ["MEDICATION_DOSAGE_MISSING"]
+
+
+def test_medication_without_raw_value_uses_source_text() -> None:
+    """raw_value도 없으면 근거 원문으로 채운다."""
+    item, issues = normalize(
+        item_type="MEDICATION", raw_value=None, normalized_value=None, source_text="타이레놀정"
+    )
+
+    assert (item.raw_value, item.normalized_value) == ("타이레놀정", None)
+    assert issues == ["MEDICATION_DOSAGE_MISSING"]
+
+
+def test_medication_long_source_text_is_not_copied_into_raw_value() -> None:
+    """근거 원문이 raw_value 칸(500자)보다 길면 자르지 않고 raw_value를 비워 둔다."""
+    item, issues = normalize(
+        item_type="MEDICATION", raw_value=None, normalized_value=None, source_text="약" * 501
+    )
+
+    assert item.raw_value is None
+    assert issues == ["MEDICATION_DOSAGE_MISSING"]
+
+
+@pytest.mark.parametrize("item_type", ["SCHEDULE", "DIAGNOSIS_TEXT", "CAUTION", "OTHER"])
+def test_other_item_types_are_unchanged(item_type: str) -> None:
+    """검사값·약 외 유형은 값을 바꾸지 않는다(원문에 없는 참고범위도 그대로)."""
+    original = ExtractedItem.model_validate(
+        make_item(item_type=item_type, normalized_value="자유 글", reference_range="없는 범위")
+    )
+
+    item, issues = normalize_item(original, LAB_RAW_TEXT)
+
+    assert item == original
+    assert issues == []

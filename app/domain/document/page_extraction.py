@@ -7,6 +7,16 @@ from typing import Self
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 NORMALIZED_BOX_MAX = 1000
+# extracted_items.raw_value VARCHAR(500)과 같다.
+RAW_VALUE_MAX_LENGTH = 500
+
+# 검사 수치: 정수나 소수(음수 포함)만 숫자로 본다. "<0.1", "6.5 %", "1e3"은 숫자가 아니다.
+_PLAIN_NUMBER = re.compile(r"-?\d+(?:\.\d+)?", re.ASCII)
+# 천 단위 쉼표가 들어간 수. "1,5"처럼 소수점으로 쓴 쉼표는 여기에 맞지 않아 실패로 센다.
+_THOUSANDS_NUMBER = re.compile(r"-?\d{1,3}(?:,\d{3})+(?:\.\d+)?", re.ASCII)
+# 참고범위 구분자: 물결과 하이픈·대시류. 원문 대조 전에 모두 ~로 바꾼다.
+_RANGE_SEPARATORS = re.compile(r"[~～∼〜\-‐‑–—−－]")
+_WHITESPACE = re.compile(r"\s+")
 
 # 주민등록번호·외국인등록번호: 앞 6자리, 구분자(없을 수도 있음), 뒤 7자리.
 # 구분자는 공백과 하이픈·대시류(- ‐ ‑ – — − －)를 합쳐 3글자까지다.
@@ -96,7 +106,7 @@ class ExtractedItem(_StrictModel):
 
     item_type: ExtractedItemType
     normalized_name: str | None = Field(max_length=200)
-    raw_value: str | None = Field(max_length=500)
+    raw_value: str | None = Field(max_length=RAW_VALUE_MAX_LENGTH)
     normalized_value: str | None = Field(max_length=500)
     unit: str | None = Field(max_length=50)
     reference_range: str | None = Field(max_length=100)
@@ -122,6 +132,82 @@ class ExtractedItem(_StrictModel):
         if not value.strip():
             raise ValueError("source_text가 비어 있습니다")
         return value
+
+
+def normalize_item(item: ExtractedItem, raw_text: str) -> tuple[ExtractedItem, list[str]]:
+    """항목 유형별로 값을 정리하고, 정리하지 못한 이유 코드를 함께 반환한다.
+
+    raw_text는 그 항목이 나온 페이지의 원문이다. 받은 값은 이미 검증과 마스킹을 거친 값이라
+    model_copy로 바꾼 필드도 그 안에서만 고른다.
+    """
+    if item.item_type is ExtractedItemType.LAB_VALUE:
+        return _normalize_lab_value(item, raw_text)
+    if item.item_type is ExtractedItemType.MEDICATION:
+        return _normalize_medication(item)
+    return item, []
+
+
+def _normalize_lab_value(item: ExtractedItem, raw_text: str) -> tuple[ExtractedItem, list[str]]:
+    issues: list[str] = []
+    # 노션 FC-08-02: normalizedValue는 숫자나 null이다. 숫자가 아닌 글자는 넣지 않는다.
+    number = next(
+        (
+            parsed
+            for candidate in (item.normalized_value, item.raw_value)
+            if (parsed := _parse_number(candidate)) is not None
+        ),
+        None,
+    )
+    if number is None:
+        issues.append("LAB_VALUE_NOT_NUMERIC")
+    reference_range = item.reference_range
+    if reference_range is not None and not _range_in_source(
+        reference_range, raw_text, item.source_text
+    ):
+        # 원문에 없는 참고범위는 모델이 지어낸 것일 수 있어 비운다. 값은 그대로 저장한다.
+        reference_range = None
+        issues.append("REFERENCE_RANGE_NOT_IN_SOURCE")
+    updated = item.model_copy(
+        update={"normalized_value": number, "reference_range": reference_range}
+    )
+    return updated, issues
+
+
+def _parse_number(value: str | None) -> str | None:
+    if value is None:
+        return None
+    text = _WHITESPACE.sub("", value)
+    if _THOUSANDS_NUMBER.fullmatch(text):
+        text = text.replace(",", "")
+    return text if _PLAIN_NUMBER.fullmatch(text) else None
+
+
+def _range_in_source(reference_range: str, raw_text: str, source_text: str) -> bool:
+    """구분자와 공백을 통일한 뒤 참고범위가 페이지 원문이나 근거 원문 안에 있는지 본다.
+
+    "12.0-16.0"과 "12.0 ~ 16.0"을 같은 범위로 본다. 음수의 - 도 ~로 바뀌지만 양쪽에 같은
+    규칙을 쓰므로 대조 결과는 같다.
+    """
+    target = _canonical_range(reference_range)
+    if not target:
+        return False
+    return target in _canonical_range(raw_text) or target in _canonical_range(source_text)
+
+
+def _canonical_range(text: str) -> str:
+    return _WHITESPACE.sub("", _RANGE_SEPARATORS.sub("~", text))
+
+
+def _normalize_medication(item: ExtractedItem) -> tuple[ExtractedItem, list[str]]:
+    # 용법 유무는 모델이 normalized_value를 비워 보냈는지로만 판단한다. 글자 모양은 보지 않는다.
+    if item.normalized_value is not None and item.normalized_value.strip():
+        return item, []
+    raw_value = item.raw_value
+    if raw_value is None and len(item.source_text) <= RAW_VALUE_MAX_LENGTH:
+        # 원문이 raw_value 칸보다 길면 자르지 않고 비워 둔다.
+        raw_value = item.source_text
+    updated = item.model_copy(update={"normalized_value": None, "raw_value": raw_value})
+    return updated, ["MEDICATION_DOSAGE_MISSING"]
 
 
 class PageExtraction(_StrictModel):

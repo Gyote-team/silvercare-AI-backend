@@ -23,6 +23,7 @@ from app.domain.document.page_extraction import (
     ExtractedItem,
     NormalizedBox,
     PageExtraction,
+    normalize_item,
 )
 from app.domain.document.page_split import PageImage
 from app.infrastructure.providers.llm.prompt_loader import load_prompt
@@ -99,7 +100,7 @@ class OpenAIPageExtractor:
         items, issue_counts = _validate_items(envelope.items)
         document_type = _document_type(envelope.document_type, issue_counts)
         return PageExtractionResult(
-            extraction=_to_pixel_page(document_type, envelope.raw_text, items, page),
+            extraction=_to_pixel_page(document_type, envelope.raw_text, items, page, issue_counts),
             usage=self._usage(body),
             issue_counts=issue_counts,
         )
@@ -224,19 +225,26 @@ def _validate_items(raw_items: list[Any]) -> tuple[list[_WireItem], Counter[str]
 
 
 def _to_pixel_page(
-    document_type: DocumentType, raw_text: str, wire_items: list[_WireItem], page: PageImage
+    document_type: DocumentType,
+    raw_text: str,
+    wire_items: list[_WireItem],
+    page: PageImage,
+    issue_counts: Counter[str],
 ) -> PageExtraction:
-    items = [
-        ExtractedItem(
-            **item.model_dump(exclude={"source_box"}),
+    """박스를 픽셀 좌표로 바꾸고 유형별로 값을 정리한다. 정리 못 한 이유는 issue_counts에 센다."""
+    items: list[ExtractedItem] = []
+    for wire_item in wire_items:
+        item = ExtractedItem(
+            **wire_item.model_dump(exclude={"source_box"}),
             source_box=(
-                item.source_box.to_pixel_box(page.width_px, page.height_px)
-                if item.source_box is not None
+                wire_item.source_box.to_pixel_box(page.width_px, page.height_px)
+                if wire_item.source_box is not None
                 else None
             ),
         )
-        for item in wire_items
-    ]
+        item, issues = normalize_item(item, raw_text)
+        issue_counts.update(issues)
+        items.append(item)
     return PageExtraction(document_type=document_type, raw_text=raw_text, items=items)
 
 
