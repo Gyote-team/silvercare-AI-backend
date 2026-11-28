@@ -48,7 +48,8 @@ class VlmUsage:
 class PageExtractionResult:
     """페이지 한 장의 추출 결과와 그 호출의 사용량.
 
-    issue_counts는 검증에서 버리거나 고친 항목 수를 이유 코드별로 센 값이다. 원문은 담지 않는다.
+    issue_counts는 응답 검증에서 버린 항목(DROPPED_*)과 계약에 없는 문서 종류를 이유 코드별로 센
+    값이다. 원문은 담지 않는다. 유형별 정규화는 분석 유스케이스가 한다.
     """
 
     extraction: PageExtraction

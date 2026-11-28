@@ -25,7 +25,6 @@ from app.infrastructure.providers.llm.openai_page_extractor import (
 API_KEY = "sk-test-secret-value"
 SECRET_API_KEY = SecretStr(API_KEY)
 SOURCE_TEXT = "혈색소 13.5 g/dL"
-# 참고범위는 원문에 "12.0 ~ 16.0"으로, 항목에는 "12.0-16.0"으로 적어 같은 범위로 보는지도 확인한다.
 RAW_TEXT = "합성 검사 결과지\n혈색소 13.5 g/dL 12.0 ~ 16.0"
 PAGE = PageImage(page_no=1, png_bytes=b"fake-png-bytes", width_px=1240, height_px=1754)
 SETTINGS_ENV_NAMES = [
@@ -257,10 +256,12 @@ def test_dropped_item_with_resident_number_is_not_kept() -> None:
     assert "1234567" not in repr(result)
 
 
-def test_items_are_normalized_and_issues_counted() -> None:
-    """유형별 정리를 거친 항목을 돌려주고, 정리하지 못한 이유를 검증 폐기 수와 함께 센다."""
+def test_adapter_does_not_normalize_items() -> None:
+    """어댑터는 값을 정리하지 않고 그대로 돌려준다. 이유 코드는 검증에서 버린 항목만 센다.
+
+    유형별 정규화는 분석 유스케이스가 한다(test_analyze_document에서 확인).
+    """
     items = [
-        make_item(source_text="합성 A"),
         make_item(source_text="합성 B", normalized_value="6.5 %", raw_value="6.5 %"),
         make_item(source_text="합성 C", reference_range="3.5-5.0"),
         make_item(
@@ -276,18 +277,12 @@ def test_items_are_normalized_and_issues_counted() -> None:
 
     result = make_extractor(recorder).extract_page(PAGE)
 
-    a, b, c, d = result.extraction.items
-    assert (a.normalized_value, a.reference_range) == ("13.5", "12.0-16.0")
-    assert (b.raw_value, b.normalized_value) == ("6.5 %", None)
-    assert (c.normalized_value, c.reference_range) == ("13.5", None)
-    assert (d.raw_value, d.normalized_value) == ("합성 D 1정", None)
+    b, c, d = result.extraction.items
+    assert (b.raw_value, b.normalized_value) == ("6.5 %", "6.5 %")
+    assert (c.normalized_value, c.reference_range) == ("13.5", "3.5-5.0")
+    assert (d.raw_value, d.normalized_value) == (None, None)
     assert c.source_box == SourceBox(x=124, y=350, width=620, height=176)
-    assert result.issue_counts == {
-        "DROPPED_ENUM": 1,
-        "LAB_VALUE_NOT_NUMERIC": 1,
-        "REFERENCE_RANGE_NOT_IN_SOURCE": 1,
-        "MEDICATION_DOSAGE_MISSING": 1,
-    }
+    assert result.issue_counts == {"DROPPED_ENUM": 1}
 
 
 def test_non_object_items_are_dropped_and_counted() -> None:

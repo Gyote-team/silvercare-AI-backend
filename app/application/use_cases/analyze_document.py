@@ -29,7 +29,11 @@ from app.application.ports.page_extractor import (
     VlmUsage,
 )
 from app.domain.document.document_analysis import AnalysisFailure, DocumentStatus
-from app.domain.document.page_extraction import PageExtraction, normalize_schedule
+from app.domain.document.page_extraction import (
+    PageExtraction,
+    normalize_item,
+    normalize_schedule,
+)
 from app.domain.document.page_split import PageSplitError
 from app.domain.operation.error_code import AnalysisErrorCode, FailedStep
 from app.pipelines.documents.steps.extract_pages import PageExtractionOutcome, extract_pages
@@ -221,15 +225,20 @@ def _record_outcomes(
     issue_counts: Counter[str] = Counter()
     extractions: dict[int, PageExtraction] = {}
     for page_no, result in succeeded.items():
+        # 추출기는 검증에서 버린 항목(DROPPED_*)과 DOCUMENT_TYPE_INVALID만 센다.
+        # 유형별 정규화는 어느 추출기를 써도 같게 여기서만 하고 그 이유 코드도 여기서 센다.
         issue_counts.update(result.issue_counts)
-        # 일정 날짜는 진료일이 있어야 환산할 수 있어 추출기가 아니라 여기서 정리한다.
+        raw_text = result.extraction.raw_text
         items = []
         for item in result.extraction.items:
-            normalized, item_issues = normalize_schedule(item, target.visited_on)
-            issue_counts.update(item_issues)
+            normalized, item_issues = normalize_item(item, raw_text)
+            # 일정 날짜는 진료일이 있어야 환산할 수 있다.
+            normalized, schedule_issues = normalize_schedule(normalized, target.visited_on)
+            issue_counts.update(item_issues + schedule_issues)
             items.append(normalized)
         extractions[page_no] = result.extraction.model_copy(update={"items": items})
-    # 예: "DROPPED_MISSING=1,DROPPED_STRING_TOO_LONG=2". 원문 없이 코드와 개수만 남긴다.
+    # 예: "DROPPED_MISSING=1,LAB_VALUE_NOT_NUMERIC=2". 원문 없이 코드와 개수만 로그에 남긴다.
+    # document_analyses.error_message에는 넣지 않는다. 그 칸은 실패 기록에만 쓴다.
     issues = ",".join(f"{code}={count}" for code, count in sorted(issue_counts.items())) or None
     saved = repository.save_result(
         target,
@@ -238,7 +247,6 @@ def _record_outcomes(
         extractions,
         usages[0].model_name,
         datetime.now(UTC),
-        error_message=issues,
     )
     logger.info(
         "분석 완료: document_id=%s, analysis_id=%s, status=%s, pages=%d/%d, issues=%s",

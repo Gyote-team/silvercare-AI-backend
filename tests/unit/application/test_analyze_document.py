@@ -1,5 +1,6 @@
 """문서 분석 유스케이스 단위 테스트. 저장소, 스토리지, VLM 포트는 가짜로 대신한다."""
 
+import logging
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import replace
 from datetime import date, datetime
@@ -159,7 +160,6 @@ class FakeRepository:
         self.started = started
         self.mark_failed_error = mark_failed_error
         self.calls: list[tuple] = []
-        self.saved_error_message: str | None = None
         self.started_at: datetime | None = None
         self.started_at_mismatches: list[str] = []
 
@@ -188,13 +188,10 @@ class FakeRepository:
         extractions_by_page_no: Mapping[int, PageExtraction],
         model_version: str | None,
         completed_at: datetime,
-        *,
-        error_message: str | None = None,
     ) -> bool:
         """받은 상태, 페이지별 추출 결과, 모델 이름을 기록한다. 시작 시각이 다르면 따로 기록한다."""
         if started_at != self.started_at:
             self.started_at_mismatches.append("save_result")
-        self.saved_error_message = error_message
         self.calls.append(
             ("save_result", document_status, dict(extractions_by_page_no), model_version)
         )
@@ -250,6 +247,18 @@ def run(
 def extraction_error(code: PageExtractionErrorCode) -> PageExtractionError:
     """오류 코드로 페이지 추출 예외를 만든다."""
     return PageExtractionError(code)
+
+
+@pytest.fixture(autouse=True)
+def capture_info_logs(caplog: pytest.LogCaptureFixture) -> None:
+    """이유 코드 요약은 INFO 로그에만 남으므로 이 모듈의 INFO 로그를 모은다."""
+    caplog.set_level(logging.INFO, logger=analyze_document.__module__)
+
+
+def logged_issues(caplog: pytest.LogCaptureFixture) -> str | None:
+    """마지막 "분석 완료" 로그에 남긴 이유 코드 요약을 돌려준다."""
+    records = [r for r in caplog.records if r.getMessage().startswith("분석 완료")]
+    return records[-1].args[-1]
 
 
 def test_all_pages_succeed_marks_ready() -> None:
@@ -311,17 +320,17 @@ def test_blank_page_counts_as_success() -> None:
     assert result.document_status is DocumentStatus.READY
 
 
-def test_no_item_issues_saves_no_error_message() -> None:
-    """버리거나 고친 항목이 없으면 error_message는 None이다."""
+def test_no_item_issues_logs_none(caplog: pytest.LogCaptureFixture) -> None:
+    """버리거나 고친 항목이 없으면 로그의 이유 코드 요약은 None이다."""
     repository = FakeRepository()
 
     run(repository)
 
-    assert repository.saved_error_message is None
+    assert logged_issues(caplog) is None
 
 
-def test_item_issues_are_summed_into_error_message() -> None:
-    """성공한 페이지들의 이유 코드를 더해 코드 이름 순서로 error_message에 넘긴다."""
+def test_item_issues_are_summed_into_log_only(caplog: pytest.LogCaptureFixture) -> None:
+    """성공한 페이지들의 이유 코드를 더해 코드 이름 순서로 로그에만 남긴다."""
     repository = FakeRepository()
     extractor = FakeExtractor(
         issue_counts={
@@ -332,7 +341,9 @@ def test_item_issues_are_summed_into_error_message() -> None:
 
     run(repository, extractor=extractor)
 
-    assert repository.saved_error_message == "DROPPED_ENUM=1,DROPPED_MISSING=3"
+    assert logged_issues(caplog) == "DROPPED_ENUM=1,DROPPED_MISSING=3"
+    # save_result 기록은 (이름, 상태, 추출 결과, 모델) 네 칸뿐이다. 이유 코드 요약은 없다.
+    assert len(repository.calls[-1]) == 4
 
 
 def test_some_items_dropped_marks_needs_review() -> None:
@@ -351,7 +362,9 @@ def test_some_items_dropped_marks_needs_review() -> None:
     assert result.document_status is DocumentStatus.NEEDS_REVIEW
 
 
-def test_all_items_dropped_with_text_marks_needs_review_not_failed() -> None:
+def test_all_items_dropped_with_text_marks_needs_review_not_failed(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """모든 페이지에서 항목을 전부 버려도 원문이 있으면 FAILED가 아니라 NEEDS_REVIEW다."""
     repository = FakeRepository()
     no_items = replace(RESULT, extraction=EXTRACTION.model_copy(update={"items": []}))
@@ -366,7 +379,7 @@ def test_all_items_dropped_with_text_marks_needs_review_not_failed() -> None:
     assert all(e.items == [] and e.has_text for e in extractions.values())
     assert "mark_failed" not in repository.call_names()
     assert result.document_status is DocumentStatus.NEEDS_REVIEW
-    assert repository.saved_error_message == "DROPPED_MISSING=6"
+    assert logged_issues(caplog) == "DROPPED_MISSING=6"
 
 
 @pytest.mark.parametrize(
@@ -380,18 +393,18 @@ def test_all_items_dropped_with_text_marks_needs_review_not_failed() -> None:
         "DOCUMENT_TYPE_INVALID",
     ],
 )
-def test_normalization_issues_only_keep_ready(code: str) -> None:
-    """정규화 실패와 문서 종류 오류만 있으면 항목이 남아 있어 READY다. 코드는 기록한다."""
+def test_normalization_issues_only_keep_ready(code: str, caplog: pytest.LogCaptureFixture) -> None:
+    """정규화 실패와 문서 종류 오류만 있으면 항목이 남아 있어 READY다. 코드는 로그에 남긴다."""
     repository = FakeRepository()
     extractor = FakeExtractor(issue_counts={1: {code: 2}})
 
     result = run(repository, extractor=extractor)
 
     assert result.document_status is DocumentStatus.READY
-    assert repository.saved_error_message == f"{code}=2"
+    assert logged_issues(caplog) == f"{code}=2"
 
 
-def test_schedule_failure_from_use_case_keeps_ready() -> None:
+def test_schedule_failure_from_use_case_keeps_ready(caplog: pytest.LogCaptureFixture) -> None:
     """유스케이스가 센 일정 환산 실패도 문서 상태를 바꾸지 않는다."""
     repository = FakeRepository(target=replace(TARGET, visited_on=None))
     extractor = FakeExtractor(result=schedule_result("2주 후"))
@@ -399,10 +412,48 @@ def test_schedule_failure_from_use_case_keeps_ready() -> None:
     result = run(repository, extractor=extractor)
 
     assert result.document_status is DocumentStatus.READY
-    assert repository.saved_error_message == "SCHEDULE_DATE_UNRESOLVED=3"
+    assert logged_issues(caplog) == "SCHEDULE_DATE_UNRESOLVED=3"
 
 
-def test_issues_on_failed_page_are_not_counted() -> None:
+def lab_item(**overrides: Any) -> ExtractedItem:
+    """합성 검사값 항목 하나를 만든다. 넘긴 값으로 필드를 바꾼다."""
+    return ITEM.model_copy(update={"item_type": ExtractedItemType.LAB_VALUE, **overrides})
+
+
+def test_fake_extractor_items_are_normalized_in_use_case(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """정규화는 유스케이스에서 하므로, 정규화하지 않는 가짜 추출기로 돌려도 저장 항목이 정리된다."""
+    raw_text = "혈색소 13.5 g/dL 12.0 ~ 16.0"
+    items = [
+        lab_item(raw_value="13.5", normalized_value="13.5", reference_range="12.0-16.0"),
+        lab_item(raw_value="<0.1", normalized_value="0.1", source_text="CRP <0.1 mg/dL"),
+        lab_item(raw_value="6.5 %", normalized_value="6.5 %"),
+        lab_item(raw_value="13.5", normalized_value="13.5", reference_range="3.5-5.0"),
+        ITEM.model_copy(update={"item_type": ExtractedItemType.MEDICATION, "raw_value": None}),
+    ]
+    extraction = PageExtraction(
+        document_type=DocumentType.LAB_RESULT, raw_text=raw_text, items=items
+    )
+    extractor = FakeExtractor(result=replace(RESULT, extraction=extraction))
+    repository = FakeRepository()
+
+    result = run(repository, extractor=extractor)
+
+    clean, inequality, percent, no_range, medication = saved_items(repository)
+    assert (clean.normalized_value, clean.reference_range) == ("13.5", "12.0-16.0")
+    assert (inequality.raw_value, inequality.normalized_value) == ("<0.1", None)
+    assert (percent.raw_value, percent.normalized_value) == ("6.5 %", None)
+    assert (no_range.normalized_value, no_range.reference_range) == ("13.5", None)
+    assert (medication.raw_value, medication.normalized_value) == ("합성 문장", None)
+    # 정규화 실패는 항목이 남아 있어 문서 상태를 바꾸지 않는다. 세 페이지분이 센다.
+    assert result.document_status is DocumentStatus.READY
+    assert logged_issues(caplog) == (
+        "LAB_VALUE_NOT_NUMERIC=6,MEDICATION_DOSAGE_MISSING=3,REFERENCE_RANGE_NOT_IN_SOURCE=3"
+    )
+
+
+def test_issues_on_failed_page_are_not_counted(caplog: pytest.LogCaptureFixture) -> None:
     """실패한 페이지는 결과가 없어 이유 코드도 더하지 않는다."""
     repository = FakeRepository()
     extractor = FakeExtractor(
@@ -412,7 +463,7 @@ def test_issues_on_failed_page_are_not_counted() -> None:
 
     result = run(repository, extractor=extractor)
 
-    assert repository.saved_error_message == "DROPPED_MISSING=1"
+    assert logged_issues(caplog) == "DROPPED_MISSING=1"
     assert result.document_status is DocumentStatus.NEEDS_REVIEW
 
 
@@ -430,7 +481,7 @@ def saved_items(repository: FakeRepository, page_no: int = 1) -> list[ExtractedI
     return repository.calls[-1][2][page_no].items
 
 
-def test_schedule_dates_use_visited_on_and_are_counted() -> None:
+def test_schedule_dates_use_visited_on_and_are_counted(caplog: pytest.LogCaptureFixture) -> None:
     """일정 항목은 진료일 기준으로 환산해 저장하고, 실패와 연도 추측을 이유 코드로 센다."""
     repository = FakeRepository(target=replace(TARGET, visited_on=date(2026, 12, 20)))
     extractor = FakeExtractor(result=schedule_result("2주 후", "1월 5일", "다음 진료 때"))
@@ -443,10 +494,12 @@ def test_schedule_dates_use_visited_on_and_are_counted() -> None:
     assert month_day.normalized_value == "2027-01-05"
     assert (unknown.raw_value, unknown.normalized_value) == ("다음 진료 때", None)
     # 세 페이지가 같은 결과라 각 코드가 3번씩 세어진다.
-    assert repository.saved_error_message == "SCHEDULE_DATE_UNRESOLVED=3,SCHEDULE_YEAR_INFERRED=3"
+    assert logged_issues(caplog) == "SCHEDULE_DATE_UNRESOLVED=3,SCHEDULE_YEAR_INFERRED=3"
 
 
-def test_schedule_without_visited_on_keeps_only_absolute_dates() -> None:
+def test_schedule_without_visited_on_keeps_only_absolute_dates(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """진료일을 모르면 상대 날짜는 실패로 세고 연월일 날짜만 환산한다."""
     repository = FakeRepository(target=replace(TARGET, visited_on=None))
     extractor = FakeExtractor(result=schedule_result("2주 후", "2026년 12월 3일"))
@@ -456,7 +509,7 @@ def test_schedule_without_visited_on_keeps_only_absolute_dates() -> None:
     _, relative, absolute = saved_items(repository)
     assert relative.normalized_value is None
     assert absolute.normalized_value == "2026-12-03"
-    assert repository.saved_error_message == "SCHEDULE_DATE_UNRESOLVED=3"
+    assert logged_issues(caplog) == "SCHEDULE_DATE_UNRESOLVED=3"
 
 
 def test_all_pages_fail_marks_failed_with_first_failure() -> None:

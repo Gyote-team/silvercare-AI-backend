@@ -316,6 +316,95 @@ def test_lab_value_with_inequality_is_not_numeric(normalized_value: str, raw_val
     assert issues == ["LAB_VALUE_NOT_NUMERIC"]
 
 
+@pytest.mark.parametrize("raw_value", ["0.1", None])
+def test_lab_value_with_inequality_in_source_text_is_not_numeric(raw_value: str | None) -> None:
+    """raw_value에 부등호가 없어도 근거 원문에 있으면 숫자로 저장하지 않는다."""
+    item, issues = normalize(
+        raw_value=raw_value,
+        normalized_value="0.1",
+        source_text="CRP <0.1 mg/dL",
+        reference_range=None,
+    )
+
+    assert (item.normalized_value, item.raw_value) == (None, raw_value)
+    assert issues == ["LAB_VALUE_NOT_NUMERIC"]
+
+
+@pytest.mark.parametrize(
+    ("source_text", "reference_range"),
+    [
+        ("eGFR 85 mL/min ≥60", "≥60"),
+        ("eGFR 85 mL/min ≥ 60", "≥60"),
+        ("eGFR 85 mL/min 60 이상", "60 이상"),
+        ("LDL 110 mg/dL <130", "< 130"),
+    ],
+)
+def test_inequality_only_in_reference_range_keeps_number(
+    source_text: str, reference_range: str
+) -> None:
+    """근거 원문의 부등호가 그 항목의 참고범위 글자뿐이면 값은 숫자로 남긴다."""
+    value = source_text.split()[1]
+    item, issues = normalize(
+        raw_text=source_text,
+        raw_value=value,
+        normalized_value=value,
+        source_text=source_text,
+        reference_range=reference_range,
+    )
+
+    assert item.normalized_value == value
+    assert item.reference_range == reference_range
+    assert issues == []
+
+
+def test_inequality_in_source_without_reference_range_is_not_numeric() -> None:
+    """참고범위가 없으면 근거 원문의 부등호를 지우지 못해 숫자로 두지 않는다(안전한 쪽)."""
+    item, issues = normalize(
+        raw_value="85", normalized_value="85", source_text="eGFR 85 ≥60", reference_range=None
+    )
+
+    assert item.normalized_value is None
+    assert issues == ["LAB_VALUE_NOT_NUMERIC"]
+
+
+@pytest.mark.parametrize(
+    ("reference_range", "raw_text"),
+    [
+        ("2.0-16.0", "혈색소 13.5 g/dL, 참고범위 12.0-16.0"),
+        ("0-16.0", "혈색소 13.5 g/dL, 참고범위 12.0-16.0"),
+        ("12.0-16.0", "혈색소 13.5 g/dL, 참고범위 12.0-16.05"),
+        ("12.0-16.0", "혈색소 13.5 g/dL, 참고범위 12.0-16.0.5"),
+    ],
+)
+def test_reference_range_matching_only_part_of_number_becomes_none(
+    reference_range: str, raw_text: str
+) -> None:
+    """원문의 다른 수 일부로만 맞는 범위는 원문에 없는 것으로 본다."""
+    item, issues = normalize(
+        raw_text=raw_text, reference_range=reference_range, source_text="혈색소 13.5 g/dL"
+    )
+
+    assert item.reference_range is None
+    assert issues == ["REFERENCE_RANGE_NOT_IN_SOURCE"]
+
+
+@pytest.mark.parametrize(
+    ("reference_range", "raw_text"),
+    [
+        ("12.0-16.0", "혈색소 13.5 g/dL, 참고범위 12.0-16.0."),
+        ("12.0-16.0", "혈색소 13.5 12.0-16.0"),
+        ("< 200", "총콜레스테롤 180 <200"),
+        ("<200", "총콜레스테롤 180 < 200"),
+    ],
+)
+def test_reference_range_at_number_boundary_is_kept(reference_range: str, raw_text: str) -> None:
+    """문장 끝 마침표, 앞 수와 공백으로 떨어진 범위, 부등호 뒤 공백 차이는 같은 범위로 본다."""
+    item, issues = normalize(raw_text=raw_text, reference_range=reference_range)
+
+    assert item.reference_range == reference_range
+    assert issues == []
+
+
 @pytest.mark.parametrize(
     ("reference_range", "raw_text"),
     [
@@ -464,6 +553,8 @@ def schedule(
         ("2주 후", "2026-12-12"),
         ("2 주 뒤 외래", "2026-12-12"),
         ("2주 후 외래", "2026-12-12"),
+        ("다음 진료 2주 후", "2026-12-12"),
+        ("외래 - 2주 후", "2026-12-12"),
         ("2주 후 오전 10시", "2026-12-12"),
         ("다음 달 외래 예약", "2026-12-28"),
         ("1주일 후", "2026-12-05"),
@@ -565,6 +656,11 @@ def test_absolute_date_without_base_date_is_resolved(raw_value: str) -> None:
         "일주일 후",
         "3일 전",
         "2~3주 후",
+        "2 ~ 3주 후",
+        "2 - 3주 후",
+        "1 - 2개월 후",
+        "2 – 3일 뒤",
+        "2주 ~ 3주 후",
         "2.5주 후",
         "0일 후",
         "다다음 주",

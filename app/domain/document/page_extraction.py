@@ -20,6 +20,7 @@ _THOUSANDS_NUMBER = re.compile(r"-?\d{1,3}(?:,\d{3})+(?:\.\d+)?", re.ASCII)
 # 참고범위 구분자: 물결과 하이픈·대시류. 원문 대조 전에 모두 ~로 바꾼다.
 _RANGE_SEPARATORS = re.compile(r"[~～∼〜\-‐‑–—−－]")
 _WHITESPACE = re.compile(r"\s+")
+_NUMBER_CHAR = re.compile(r"[\d.]", re.ASCII)
 # 검사값 원문의 부등호·범위 표현. NFKC로 전각(＜ ＞)을 반각으로 바꾼 뒤 찾는다.
 _INEQUALITY = re.compile(r"[<>≤≥]|미만|이하|이상|초과")
 
@@ -156,11 +157,8 @@ def _normalize_lab_value(item: ExtractedItem, raw_text: str) -> tuple[ExtractedI
     issues: list[str] = []
     # 노션 FC-08-02: normalizedValue는 숫자나 null이다. 숫자가 아닌 글자는 넣지 않는다.
     # 원문이 "<0.1"처럼 범위를 말하면 모델이 "0.1"로 정리했어도 정확한 수가 아니어서 비운다.
-    has_inequality = item.raw_value is not None and bool(
-        _INEQUALITY.search(unicodedata.normalize("NFKC", item.raw_value))
-    )
     number = None
-    if not has_inequality:
+    if not _has_inequality(item):
         number = next(
             (
                 parsed
@@ -184,6 +182,23 @@ def _normalize_lab_value(item: ExtractedItem, raw_text: str) -> tuple[ExtractedI
     return updated, issues
 
 
+def _has_inequality(item: ExtractedItem) -> bool:
+    """raw_value나 근거 원문(source_text)에 부등호·미만·이상 같은 표현이 있는지 본다.
+
+    페이지 원문 전체는 다른 항목의 표현까지 걸리므로 보지 않는다. 근거 원문에서는 그 항목의
+    참고범위 글자를 먼저 지운다. "eGFR 85 mL/min ≥60"의 "≥60"은 값이 아니라 참고범위다.
+    참고범위를 원문과 다르게 적었으면 지워지지 않아 숫자로 두지 않는다(안전한 쪽).
+    """
+    if item.raw_value is not None and _INEQUALITY.search(
+        unicodedata.normalize("NFKC", item.raw_value)
+    ):
+        return True
+    source = _canonical_range(item.source_text)
+    if item.reference_range is not None and (reference := _canonical_range(item.reference_range)):
+        source = source.replace(reference, " ")
+    return bool(_INEQUALITY.search(source))
+
+
 def _parse_number(value: str | None) -> str | None:
     if value is None:
         return None
@@ -197,17 +212,35 @@ def _range_in_source(reference_range: str, raw_text: str, source_text: str) -> b
     """구분자와 공백을 통일한 뒤 참고범위가 페이지 원문이나 근거 원문 안에 있는지 본다.
 
     "12.0-16.0"과 "12.0 ~ 16.0"을 같은 범위로 본다. 음수의 - 도 ~로 바뀌지만 양쪽에 같은
-    규칙을 쓰므로 대조 결과는 같다.
+    규칙을 쓰므로 대조 결과는 같다. 다른 수의 일부로만 맞으면 불일치다. "2.0-16.0"은
+    "12.0-16.0" 안에 있어도 앞이 숫자라 맞지 않는다.
     """
     target = _canonical_range(reference_range)
     if not target:
         return False
-    return target in _canonical_range(raw_text) or target in _canonical_range(source_text)
+    # 앞뒤가 숫자이거나, 숫자에 붙은 소수점("12.0"의 ".0")이면 같은 수의 일부다.
+    # 문장 끝 마침표("12.0-16.0.")는 뒤에 숫자가 없어 경계로 본다. 범위가 "<200"처럼 숫자가
+    # 아닌 글자로 시작하거나 끝나면 그쪽은 수가 이어질 수 없어 보지 않는다("180 <200").
+    before = r"(?<!\d)(?<!\d\.)" if _NUMBER_CHAR.match(target[0]) else ""
+    after = r"(?!\d)(?!\.\d)" if _NUMBER_CHAR.match(target[-1]) else ""
+    pattern = re.compile(before + re.escape(target) + after)
+    return any(pattern.search(_canonical_range(text)) for text in (raw_text, source_text))
 
 
 def _canonical_range(text: str) -> str:
-    # 전각 숫자·기호("１２．０～１６．０")를 반각으로 맞춘 뒤 구분자와 공백을 통일한다.
-    return _WHITESPACE.sub("", _RANGE_SEPARATORS.sub("~", unicodedata.normalize("NFKC", text)))
+    """전각 숫자·기호("１２．０～１６．０")를 반각으로, 구분자를 ~로 맞추고 공백을 지운다.
+
+    숫자와 숫자 사이 공백만 한 칸으로 남긴다. 지우면 "13.5 12.0 ~ 16.0"이 "13.512.0~16.0"으로
+    붙어 숫자 경계를 볼 수 없다.
+    """
+    text = _RANGE_SEPARATORS.sub("~", unicodedata.normalize("NFKC", text))
+    return _WHITESPACE.sub(_keep_gap_between_numbers, text)
+
+
+def _keep_gap_between_numbers(gap: re.Match[str]) -> str:
+    before = gap.string[gap.start() - 1 : gap.start()]
+    after = gap.string[gap.end() : gap.end() + 1]
+    return " " if _NUMBER_CHAR.fullmatch(before) and _NUMBER_CHAR.fullmatch(after) else ""
 
 
 def _normalize_medication(item: ExtractedItem) -> tuple[ExtractedItem, list[str]]:
@@ -258,6 +291,9 @@ _NO_FINER_TIME = r"(?!\s*(?:\d|말|초|중순|상순|하순|주말|평일|[월�
 _RELATIVE = re.compile(
     rf"(?<![\d.~∼〜\-–—])([1-9]\d*)\s*(주일|일|주|개월)\s*(?:후|뒤){_NO_FINER_TIME}", re.ASCII
 )
+# 숫자나 단위(주·일·개월) 뒤, 숫자 앞에 있는 범위 기호와 그 앞뒤 공백. "2주 ~ 3주 후"도 범위다.
+# 앞이 숫자·단위가 아니면 글머리표로 보고 건드리지 않는다("외래 - 2주 후").
+_NUMBER_RANGE_GAP = re.compile(r"(?<=[\d주일월])\s*([~∼〜\-–—])\s*(?=\d)")
 # "다다음 주"는 받지 않는다.
 _NEXT = re.compile(rf"(?<!다)다음\s*(주|달){_NO_FINER_TIME}")
 
@@ -266,7 +302,8 @@ def _resolve_schedule_date(text: str, base_date: date | None) -> tuple[str | Non
     """지원하는 표현이 정확히 하나일 때만 날짜로 바꾼다. 아니면 (None, [실패 코드])다."""
     full_dates = list(_FULL_DATE.finditer(text))
     # 연월일 날짜 안의 "11월 3일"을 월일 날짜로 다시 세지 않게 지운 뒤 나머지를 찾는다.
-    rest = _FULL_DATE.sub(" ", text)
+    # 범위 기호 앞뒤 공백도 지워 "2 ~ 3주 후"를 "2~3주 후"로 만든다. _RELATIVE가 범위로 보고 막는다.
+    rest = _NUMBER_RANGE_GAP.sub(r"\1", _FULL_DATE.sub(" ", text))
     month_days = list(_MONTH_DAY.finditer(rest))
     relatives = list(_RELATIVE.finditer(rest))
     nexts = list(_NEXT.finditer(rest))
