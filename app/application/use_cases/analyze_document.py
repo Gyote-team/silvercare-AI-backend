@@ -29,6 +29,7 @@ from app.application.ports.page_extractor import (
     VlmUsage,
 )
 from app.domain.document.document_analysis import AnalysisFailure, DocumentStatus
+from app.domain.document.page_extraction import PageExtraction, normalize_schedule
 from app.domain.document.page_split import PageSplitError
 from app.domain.operation.error_code import AnalysisErrorCode, FailedStep
 from app.pipelines.documents.steps.extract_pages import PageExtractionOutcome, extract_pages
@@ -207,15 +208,23 @@ def _record_outcomes(
     usages = tuple(result.usage for result in succeeded.values())
     status = DocumentStatus.READY if len(succeeded) == page_count else DocumentStatus.NEEDS_REVIEW
     issue_counts: Counter[str] = Counter()
-    for result in succeeded.values():
+    extractions: dict[int, PageExtraction] = {}
+    for page_no, result in succeeded.items():
         issue_counts.update(result.issue_counts)
+        # 일정 날짜는 진료일이 있어야 환산할 수 있어 추출기가 아니라 여기서 정리한다.
+        items = []
+        for item in result.extraction.items:
+            normalized, item_issues = normalize_schedule(item, target.visited_on)
+            issue_counts.update(item_issues)
+            items.append(normalized)
+        extractions[page_no] = result.extraction.model_copy(update={"items": items})
     # 예: "DROPPED_MISSING=1,DROPPED_STRING_TOO_LONG=2". 원문 없이 코드와 개수만 남긴다.
     issues = ",".join(f"{code}={count}" for code, count in sorted(issue_counts.items())) or None
     saved = repository.save_result(
         target,
         started_at,
         status,
-        {page_no: result.extraction for page_no, result in succeeded.items()},
+        extractions,
         usages[0].model_name,
         datetime.now(UTC),
         error_message=issues,

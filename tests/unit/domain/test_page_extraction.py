@@ -1,5 +1,6 @@
 """페이지 추출 결과 형식 단위 테스트. 값은 모두 합성 데이터다."""
 
+from datetime import date
 from typing import Any
 
 import pytest
@@ -14,6 +15,7 @@ from app.domain.document.page_extraction import (
     SourceBox,
     mask_resident_numbers,
     normalize_item,
+    normalize_schedule,
 )
 
 RAW_TEXT = "혈색소 13.5 g/dL\n다음 진료 2026-11-03"
@@ -388,6 +390,166 @@ def test_other_item_types_are_unchanged(item_type: str) -> None:
     )
 
     item, issues = normalize_item(original, LAB_RAW_TEXT)
+
+    assert item == original
+    assert issues == []
+
+
+BASE_DATE = date(2026, 11, 28)
+
+
+def schedule(
+    raw_value: str | None, base_date: date | None = BASE_DATE
+) -> tuple[ExtractedItem, list[str]]:
+    """합성 일정 항목을 만들어 날짜를 환산한다. 모델이 넣은 normalized_value는 틀리게 둔다."""
+    item = ExtractedItem.model_validate(
+        make_item(
+            item_type="SCHEDULE",
+            raw_value=raw_value,
+            normalized_value="1999-01-01",
+            reference_range=None,
+        )
+    )
+    return normalize_schedule(item, base_date)
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "expected"),
+    [
+        ("3일 후", "2026-12-01"),
+        ("3일 뒤", "2026-12-01"),
+        ("14일후 재진", "2026-12-12"),
+        ("2주 후", "2026-12-12"),
+        ("2 주 뒤 외래", "2026-12-12"),
+        ("1주일 후", "2026-12-05"),
+        ("2주일 뒤", "2026-12-12"),
+        ("1개월 후", "2026-12-28"),
+        ("3개월 뒤 검사", "2027-02-28"),
+        ("다음 주", "2026-12-05"),
+        ("다음주 외래", "2026-12-05"),
+        ("다음 달", "2026-12-28"),
+        ("2026.12.03", "2026-12-03"),
+        ("2026-12-3 오전 10시", "2026-12-03"),
+        ("2026/1/5", "2026-01-05"),
+        ("2026. 12. 03.", "2026-12-03"),
+        ("2026년 12월 3일 오후 2시", "2026-12-03"),
+        ("2026년12월3일", "2026-12-03"),
+    ],
+)
+def test_schedule_expression_is_resolved(raw_value: str, expected: str) -> None:
+    """지원하는 표현은 진료일 기준으로 날짜만 남긴다. 모델이 넣은 값은 쓰지 않는다."""
+    item, issues = schedule(raw_value)
+
+    assert item.normalized_value == expected
+    assert item.raw_value == raw_value
+    assert issues == []
+
+
+@pytest.mark.parametrize(
+    ("base_date", "raw_value", "expected"),
+    [
+        (date(2026, 1, 31), "1개월 후", "2026-02-28"),
+        (date(2028, 1, 31), "1개월 후", "2028-02-29"),
+        (date(2026, 1, 31), "다음 달", "2026-02-28"),
+        (date(2026, 3, 31), "1개월 후", "2026-04-30"),
+        (date(2026, 11, 30), "3개월 후", "2027-02-28"),
+        (date(2026, 12, 31), "1개월 후", "2027-01-31"),
+        (date(2026, 12, 29), "1주일 후", "2027-01-05"),
+        (date(2026, 1, 31), "13개월 후", "2027-02-28"),
+    ],
+)
+def test_month_end_and_year_boundaries(base_date: date, raw_value: str, expected: str) -> None:
+    """그 달에 같은 날이 없으면 말일로 맞추고, 해를 넘기면 연도를 올린다."""
+    item, issues = schedule(raw_value, base_date)
+
+    assert item.normalized_value == expected
+    assert issues == []
+
+
+@pytest.mark.parametrize(
+    ("base_date", "raw_value", "expected"),
+    [
+        (date(2026, 12, 20), "1월 5일", "2027-01-05"),
+        (date(2026, 12, 20), "12월 25일", "2026-12-25"),
+        (date(2026, 12, 20), "12월 20일 오전", "2026-12-20"),
+        (date(2026, 12, 20), "12월 19일", "2027-12-19"),
+        (date(2027, 12, 20), "2월 29일", "2028-02-29"),
+    ],
+)
+def test_month_day_gets_inferred_year(base_date: date, raw_value: str, expected: str) -> None:
+    """월일만 있으면 진료일 연도를 붙이고 진료일보다 이르면 다음 해로 본다. 실패와 따로 센다."""
+    item, issues = schedule(raw_value, base_date)
+
+    assert item.normalized_value == expected
+    assert issues == ["SCHEDULE_YEAR_INFERRED"]
+
+
+def test_month_day_feb_29_in_common_year_fails() -> None:
+    """추측한 해에 2월 29일이 없으면 실패다."""
+    item, issues = schedule("2월 29일", date(2026, 1, 10))
+
+    assert item.normalized_value is None
+    assert issues == ["SCHEDULE_DATE_UNRESOLVED"]
+
+
+@pytest.mark.parametrize("raw_value", ["2주 후", "1주일 후", "다음 달", "12월 1일"])
+def test_relative_without_base_date_fails(raw_value: str) -> None:
+    """진료일이 없으면 상대 날짜와 월일 날짜는 환산하지 않고 실패로 센다."""
+    item, issues = schedule(raw_value, None)
+
+    assert (item.normalized_value, item.raw_value) == (None, raw_value)
+    assert issues == ["SCHEDULE_DATE_UNRESOLVED"]
+
+
+@pytest.mark.parametrize("raw_value", ["2026.12.03", "2026년 12월 3일 오전 10시"])
+def test_absolute_date_without_base_date_is_resolved(raw_value: str) -> None:
+    """연월일이 다 있는 날짜는 진료일이 없어도 환산한다."""
+    item, issues = schedule(raw_value, None)
+
+    assert item.normalized_value == "2026-12-03"
+    assert issues == []
+
+
+@pytest.mark.parametrize(
+    "raw_value",
+    [
+        None,
+        "",
+        "다음 진료 때",
+        "두 달 후",
+        "일주일 후",
+        "3일 전",
+        "2~3주 후",
+        "2.5주 후",
+        "0일 후",
+        "다다음 주",
+        "다음 주 화요일",
+        "다음 달 5일",
+        "다음 주 또는 다음 달",
+        "2주 후 또는 3주 후",
+        "2026.12.03 또는 2주 후",
+        "2026.12.01~2026.12.03",
+        "26.12.03",
+        "2026-02-30",
+        "2026.13.01",
+        "99999999일 후",
+        "12월",
+    ],
+)
+def test_unsupported_schedule_expression_fails(raw_value: str | None) -> None:
+    """지원하지 않거나 여러 날짜가 섞인 표현은 추측하지 않고 normalized_value를 비운다."""
+    item, issues = schedule(raw_value)
+
+    assert (item.normalized_value, item.raw_value) == (None, raw_value)
+    assert issues == ["SCHEDULE_DATE_UNRESOLVED"]
+
+
+@pytest.mark.parametrize("item_type", ["LAB_VALUE", "MEDICATION", "DIAGNOSIS_TEXT", "OTHER"])
+def test_schedule_normalization_skips_other_types(item_type: str) -> None:
+    """일정이 아닌 항목은 날짜처럼 보여도 바꾸지 않는다."""
+    original = ExtractedItem.model_validate(make_item(item_type=item_type, raw_value="2주 후"))
+
+    item, issues = normalize_schedule(original, BASE_DATE)
 
     assert item == original
     assert issues == []

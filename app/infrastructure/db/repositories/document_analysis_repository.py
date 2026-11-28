@@ -22,6 +22,7 @@ from app.infrastructure.db.models.document import DocumentModel
 from app.infrastructure.db.models.document_analysis import DocumentAnalysisModel
 from app.infrastructure.db.models.document_page import DocumentPageModel
 from app.infrastructure.db.models.extracted_item import ExtractedItemModel
+from app.infrastructure.db.models.visit import VisitModel
 from app.infrastructure.db.repositories.document_page_repository import (
     SqlAlchemyDocumentPageRepository,
 )
@@ -46,12 +47,15 @@ class SqlAlchemyDocumentAnalysisRepository:
         self._stale_after = stale_after
 
     def find_target(self, document_id: UUID) -> AnalysisTarget | None:
-        """삭제되지 않은 문서와 그 문서의 최신 분석 작업을 읽는다."""
+        """삭제되지 않은 문서와 그 문서의 최신 분석 작업, 진료일을 읽는다.
+
+        진료일은 진료 행의 삭제 여부와 상관없이 읽는다. 문서가 그날 진료의 것이라는 사실은 같다.
+        """
         with self._session_factory() as session:
             document = session.execute(
-                select(DocumentModel.storage_key, DocumentModel.mime_type).where(
-                    DocumentModel.id == document_id, *_NOT_DELETED
-                )
+                select(DocumentModel.storage_key, DocumentModel.mime_type, VisitModel.visited_on)
+                .outerjoin(VisitModel, VisitModel.id == DocumentModel.visit_id)
+                .where(DocumentModel.id == document_id, *_NOT_DELETED)
             ).one_or_none()
             if document is None:
                 return None
@@ -69,6 +73,7 @@ class SqlAlchemyDocumentAnalysisRepository:
             analysis_id=analysis_id,
             storage_key=document.storage_key,
             mime_type=document.mime_type,
+            visited_on=document.visited_on,
         )
 
     def mark_started(self, target: AnalysisTarget, started_at: datetime) -> bool:

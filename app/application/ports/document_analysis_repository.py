@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import Protocol
 from uuid import UUID
 
@@ -12,12 +12,17 @@ from app.domain.document.page_extraction import PageExtraction
 
 @dataclass(frozen=True)
 class AnalysisTarget:
-    """분석할 문서와 그 문서의 최신 분석 작업."""
+    """분석할 문서와 그 문서의 최신 분석 작업.
+
+    visited_on은 문서가 속한 진료의 진료일이다. 일정 항목의 상대 날짜를 환산하는 기준일이고,
+    모르면 None이다.
+    """
 
     document_id: UUID
     analysis_id: UUID
     storage_key: str
     mime_type: str
+    visited_on: date | None = None
 
 
 class DocumentAnalysisRepository(Protocol):

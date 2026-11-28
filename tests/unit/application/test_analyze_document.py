@@ -2,7 +2,7 @@
 
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import replace
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 from uuid import UUID
 
@@ -127,10 +127,12 @@ class FakeExtractor:
         errors: Mapping[int, Exception] | None = None,
         blank_page_nos: Collection[int] = (),
         issue_counts: Mapping[int, Mapping[str, int]] | None = None,
+        result: PageExtractionResult = RESULT,
     ) -> None:
         self.errors = errors or {}
         self.blank_page_nos = blank_page_nos
         self.issue_counts = issue_counts or {}
+        self.result = result
         self.requested_page_nos: list[int] = []
 
     def extract_page(self, page: PageImage) -> PageExtractionResult:
@@ -138,7 +140,7 @@ class FakeExtractor:
         self.requested_page_nos.append(page.page_no)
         if page.page_no in self.errors:
             raise self.errors[page.page_no]
-        result = BLANK_RESULT if page.page_no in self.blank_page_nos else RESULT
+        result = BLANK_RESULT if page.page_no in self.blank_page_nos else self.result
         if page.page_no in self.issue_counts:
             return replace(result, issue_counts=self.issue_counts[page.page_no])
         return result
@@ -348,6 +350,49 @@ def test_issues_on_failed_page_are_not_counted() -> None:
     run(repository, extractor=extractor)
 
     assert repository.saved_error_message == "DROPPED_MISSING=1"
+
+
+def schedule_result(*raw_values: str) -> PageExtractionResult:
+    """받은 raw_value마다 일정 항목 하나씩이 든 추출 결과를 만든다."""
+    items = [
+        ITEM.model_copy(update={"item_type": ExtractedItemType.SCHEDULE, "raw_value": raw_value})
+        for raw_value in raw_values
+    ]
+    return replace(RESULT, extraction=EXTRACTION.model_copy(update={"items": [ITEM, *items]}))
+
+
+def saved_items(repository: FakeRepository, page_no: int = 1) -> list[ExtractedItem]:
+    """마지막 save_result에 넘긴 페이지의 항목을 돌려준다."""
+    return repository.calls[-1][2][page_no].items
+
+
+def test_schedule_dates_use_visited_on_and_are_counted() -> None:
+    """일정 항목은 진료일 기준으로 환산해 저장하고, 실패와 연도 추측을 이유 코드로 센다."""
+    repository = FakeRepository(target=replace(TARGET, visited_on=date(2026, 12, 20)))
+    extractor = FakeExtractor(result=schedule_result("2주 후", "1월 5일", "다음 진료 때"))
+
+    run(repository, extractor=extractor)
+
+    other, two_weeks, month_day, unknown = saved_items(repository)
+    assert other == ITEM
+    assert two_weeks.normalized_value == "2027-01-03"
+    assert month_day.normalized_value == "2027-01-05"
+    assert (unknown.raw_value, unknown.normalized_value) == ("다음 진료 때", None)
+    # 세 페이지가 같은 결과라 각 코드가 3번씩 세어진다.
+    assert repository.saved_error_message == "SCHEDULE_DATE_UNRESOLVED=3,SCHEDULE_YEAR_INFERRED=3"
+
+
+def test_schedule_without_visited_on_keeps_only_absolute_dates() -> None:
+    """진료일을 모르면 상대 날짜는 실패로 세고 연월일 날짜만 환산한다."""
+    repository = FakeRepository(target=replace(TARGET, visited_on=None))
+    extractor = FakeExtractor(result=schedule_result("2주 후", "2026년 12월 3일"))
+
+    run(repository, extractor=extractor)
+
+    _, relative, absolute = saved_items(repository)
+    assert relative.normalized_value is None
+    assert absolute.normalized_value == "2026-12-03"
+    assert repository.saved_error_message == "SCHEDULE_DATE_UNRESOLVED=3"
 
 
 def test_all_pages_fail_marks_failed_with_first_failure() -> None:

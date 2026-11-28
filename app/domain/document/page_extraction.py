@@ -1,6 +1,8 @@
 """VLM이 페이지 한 장에서 추출한 결과 형식. 항목 필드는 extracted_items 컬럼과 같다."""
 
+import calendar
 import re
+from datetime import date, timedelta
 from enum import StrEnum
 from typing import Self
 
@@ -208,6 +210,84 @@ def _normalize_medication(item: ExtractedItem) -> tuple[ExtractedItem, list[str]
         raw_value = item.source_text
     updated = item.model_copy(update={"normalized_value": None, "raw_value": raw_value})
     return updated, ["MEDICATION_DOSAGE_MISSING"]
+
+
+def normalize_schedule(
+    item: ExtractedItem, base_date: date | None
+) -> tuple[ExtractedItem, list[str]]:
+    """일정 항목의 raw_value를 YYYY-MM-DD로 환산해 normalized_value에 넣는다.
+
+    base_date는 진료일(visits.visited_on)이다. DATE라 시간대 변환이 없다. 나중에 "오늘"을
+    기준일로 쓰게 되면 Asia/Seoul 날짜로 구해야 한다.
+    모델이 채운 normalized_value는 연도를 추측했을 수 있어 쓰지 않고 raw_value에서 다시 구한다.
+    시간은 버리고 raw_value에만 남는다. SCHEDULE이 아닌 항목은 그대로 반환한다.
+    """
+    if item.item_type is not ExtractedItemType.SCHEDULE:
+        return item, []
+    resolved, issues = _resolve_schedule_date(item.raw_value, base_date)
+    return item.model_copy(update={"normalized_value": resolved}), issues
+
+
+_SCHEDULE_UNRESOLVED = "SCHEDULE_DATE_UNRESOLVED"
+# 날짜는 앞뒤가 다른 숫자에 붙어 있지 않을 때만 받는다. 날짜 범위는 두 개로 세어 실패다.
+_FULL_DATE = re.compile(
+    r"(?<!\d)(\d{4})\s*"
+    r"(?:[./\-]\s*(\d{1,2})\s*[./\-]\s*(\d{1,2})|년\s*(\d{1,2})\s*월\s*(\d{1,2})\s*일)"
+    r"(?!\d)",
+    re.ASCII,
+)
+_MONTH_DAY = re.compile(r"(?<!\d)(\d{1,2})\s*월\s*(\d{1,2})\s*일", re.ASCII)
+# 주일을 주보다 먼저 둬야 "1주일 후"가 주일로 읽힌다. N은 1 이상이다.
+# 앞에 숫자·소수점·범위 기호가 붙으면 받지 않는다. "2~3주 후", "2.5주 후"를 3주·5주로 읽지 않는다.
+_RELATIVE = re.compile(r"(?<![\d.~∼〜\-–—])([1-9]\d*)\s*(주일|일|주|개월)\s*(?:후|뒤)", re.ASCII)
+# "다다음 주", "다음 주 화요일", "다음 달 5일"은 더 정확한 날짜를 말하는 다른 표현이라 받지 않는다.
+_NEXT = re.compile(r"(?<!다)다음\s*(주|달)(?!\s*(?:\d|[월화수목금토일]요일))")
+
+
+def _resolve_schedule_date(
+    text: str | None, base_date: date | None
+) -> tuple[str | None, list[str]]:
+    """지원하는 표현이 정확히 하나일 때만 날짜로 바꾼다. 아니면 (None, [실패 코드])다."""
+    if text is None:
+        return None, [_SCHEDULE_UNRESOLVED]
+    full_dates = list(_FULL_DATE.finditer(text))
+    # 연월일 날짜 안의 "11월 3일"을 월일 날짜로 다시 세지 않게 지운 뒤 나머지를 찾는다.
+    rest = _FULL_DATE.sub(" ", text)
+    month_days = list(_MONTH_DAY.finditer(rest))
+    relatives = list(_RELATIVE.finditer(rest))
+    nexts = list(_NEXT.finditer(rest))
+    if len(full_dates) + len(month_days) + len(relatives) + len(nexts) != 1:
+        return None, [_SCHEDULE_UNRESOLVED]
+    try:
+        if full_dates:
+            year, *parts = (int(part) for part in full_dates[0].groups() if part is not None)
+            return date(year, *parts).isoformat(), []
+        if base_date is None:
+            return None, [_SCHEDULE_UNRESOLVED]
+        if month_days:
+            month, day = (int(part) for part in month_days[0].groups())
+            # 일정은 앞으로의 일이므로 기준일보다 이른 월일은 다음 해로 본다.
+            year = base_date.year + ((month, day) < (base_date.month, base_date.day))
+            return date(year, month, day).isoformat(), ["SCHEDULE_YEAR_INFERRED"]
+        if relatives:
+            count, unit = int(relatives[0].group(1)), relatives[0].group(2)
+            return _shift(base_date, count, unit).isoformat(), []
+        unit = "주" if nexts[0].group(1) == "주" else "개월"
+        return _shift(base_date, 1, unit).isoformat(), []
+    except (ValueError, OverflowError):
+        # 없는 날짜(2월 30일, 그해에 없는 2월 29일)나 날짜 범위를 넘는 경우다.
+        return None, [_SCHEDULE_UNRESOLVED]
+
+
+def _shift(base_date: date, count: int, unit: str) -> date:
+    if unit == "일":
+        return base_date + timedelta(days=count)
+    if unit in ("주", "주일"):
+        return base_date + timedelta(weeks=count)
+    # 개월: 그 달에 같은 날이 없으면 말일로 맞춘다(1월 31일 + 1개월 → 2월 28일 또는 29일).
+    months = base_date.month - 1 + count
+    year, month = base_date.year + months // 12, months % 12 + 1
+    return date(year, month, min(base_date.day, calendar.monthrange(year, month)[1]))
 
 
 class PageExtraction(_StrictModel):
