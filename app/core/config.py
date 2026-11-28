@@ -18,9 +18,7 @@ class Settings(BaseSettings):
     llm_provider: str = "openai"
     # 결과 문서 작업이 아닌 VLM 파이프라인도 이 설정을 사용하므로, 실제 호출 시점에만 키를 검증한다.
     llm_api_key: SecretStr | None = None
-    llm_base_url: str = Field(
-        default="https://api.openai.com/v1", min_length=1
-    )
+    llm_base_url: str = Field(default="https://api.openai.com/v1", min_length=1)
     llm_model: str = Field(default="gpt-5.6-sol", min_length=1)
     llm_timeout_seconds: float = Field(default=90, gt=0, le=120)
     llm_max_retries: int = Field(default=2, ge=0, le=5)
@@ -63,6 +61,10 @@ class Settings(BaseSettings):
     chat_retrieval_enabled: bool = True
     chat_retrieval_top_k: int = Field(default=8, gt=0, le=40)
     chat_retrieval_min_similarity: float = Field(default=0.30, ge=-1, le=1)
+    # AI 작업 재시도 상한. 첫 실행은 execution_no 1이므로 재시도 횟수는 execution_no - 1이다.
+    operation_max_retries: int = Field(default=3, ge=0, le=10)
+    operation_retry_worker_enabled: bool = True
+    operation_retry_batch_size: int = Field(default=10, gt=0, le=100)
 
     @model_validator(mode="after")
     def validate_stt_lease(self):
