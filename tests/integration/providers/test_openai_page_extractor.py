@@ -25,7 +25,7 @@ from app.infrastructure.providers.llm.openai_page_extractor import (
 API_KEY = "sk-test-secret-value"
 SECRET_API_KEY = SecretStr(API_KEY)
 SOURCE_TEXT = "혈색소 13.5 g/dL"
-RAW_TEXT = "합성 검사 결과지\n혈색소 13.5 g/dL"
+RAW_TEXT = "합성 검사 결과지\n혈색소 13.5 g/dL 12.0 ~ 16.0"
 PAGE = PageImage(page_no=1, png_bytes=b"fake-png-bytes", width_px=1240, height_px=1754)
 SETTINGS_ENV_NAMES = [
     "OPENAI_API_KEY",
@@ -39,11 +39,8 @@ SETTINGS_ENV_NAMES = [
 Handler = Callable[[httpx.Request], httpx.Response]
 
 
-def make_output_text(*, raw_text: str | None = RAW_TEXT, **item_overrides: Any) -> str:
-    """합성 검사값 항목 하나가 든 모델 출력 JSON 문자열을 만든다. 박스는 0~1000 좌표다.
-
-    raw_text가 None이면 raw_text 키를 뺀다.
-    """
+def make_item(**overrides: Any) -> dict[str, Any]:
+    """합성 검사값 항목 하나를 만든다. 박스는 0~1000 좌표다."""
     item: dict[str, Any] = {
         "item_type": "LAB_VALUE",
         "normalized_name": "혈색소",
@@ -55,10 +52,20 @@ def make_output_text(*, raw_text: str | None = RAW_TEXT, **item_overrides: Any) 
         "source_text": SOURCE_TEXT,
         "source_box": {"x": 100, "y": 200, "width": 500, "height": 100},
     }
-    page: dict[str, Any] = {"document_type": "LAB_RESULT", "items": [{**item, **item_overrides}]}
+    return {**item, **overrides}
+
+
+def make_page_text(items: list[Any], *, raw_text: str | None = RAW_TEXT) -> str:
+    """받은 항목이 든 모델 출력 JSON 문자열을 만든다. raw_text가 None이면 raw_text 키를 뺀다."""
+    page: dict[str, Any] = {"document_type": "LAB_RESULT", "items": items}
     if raw_text is not None:
         page["raw_text"] = raw_text
     return json.dumps(page, ensure_ascii=False)
+
+
+def make_output_text(*, raw_text: str | None = RAW_TEXT, **item_overrides: Any) -> str:
+    """합성 검사값 항목 하나가 든 모델 출력 JSON 문자열을 만든다."""
+    return make_page_text([make_item(**item_overrides)], raw_text=raw_text)
 
 
 def make_body(content: dict[str, Any], **overrides: Any) -> dict[str, Any]:
@@ -187,21 +194,163 @@ def test_resident_number_in_raw_text_is_masked() -> None:
     assert result.extraction.raw_text == "홍길동 500101-*******"
 
 
+def test_no_items_is_success_without_issues() -> None:
+    """항목이 0개인 페이지는 성공이고 이유 코드도 없다."""
+    recorder = Recorder(body=text_body(make_page_text([])))
+
+    result = make_extractor(recorder).extract_page(PAGE)
+
+    assert result.extraction.items == []
+    assert result.extraction.raw_text == RAW_TEXT
+    assert result.issue_counts == {}
+
+
+def test_some_invalid_items_are_dropped_and_counted() -> None:
+    """틀린 항목만 버리고 맞는 항목은 남기며, 버린 수를 첫 오류 종류별로 센다."""
+    items = [
+        make_item(source_text="합성 A"),
+        make_item(item_type="SURGERY"),
+        make_item(source_text="합성 B"),
+    ]
+    recorder = Recorder(body=text_body(make_page_text(items)))
+
+    result = make_extractor(recorder).extract_page(PAGE)
+
+    assert [item.source_text for item in result.extraction.items] == ["합성 A", "합성 B"]
+    assert result.issue_counts == {"DROPPED_ENUM": 1}
+
+
+def test_all_invalid_items_leave_page_with_no_items() -> None:
+    """모든 항목이 틀려도 페이지는 성공이고 원문은 남는다. 이유 코드에 원문은 들어가지 않는다."""
+    missing_confidence = make_item()
+    del missing_confidence["confidence"]
+    items = [
+        make_item(source_text=""),
+        make_item(source_text="  "),
+        missing_confidence,
+        make_item(unit="u" * 51),
+        make_item(confidence=1.5),
+    ]
+    recorder = Recorder(body=text_body(make_page_text(items)))
+
+    result = make_extractor(recorder).extract_page(PAGE)
+
+    assert result.extraction.items == []
+    assert result.extraction.raw_text == RAW_TEXT
+    assert result.issue_counts == {
+        "DROPPED_VALUE_ERROR": 2,
+        "DROPPED_MISSING": 1,
+        "DROPPED_STRING_TOO_LONG": 1,
+        "DROPPED_LESS_THAN_EQUAL": 1,
+    }
+    assert all(SOURCE_TEXT not in code for code in result.issue_counts)
+
+
+def test_dropped_item_with_resident_number_is_not_kept() -> None:
+    """버린 항목은 결과 어디에도 남지 않는다."""
+    items = [make_item(source_text="500101-1234567", item_type="SURGERY")]
+    recorder = Recorder(body=text_body(make_page_text(items)))
+
+    result = make_extractor(recorder).extract_page(PAGE)
+
+    assert "1234567" not in repr(result)
+
+
+def test_adapter_does_not_normalize_items() -> None:
+    """어댑터는 값을 정리하지 않고 그대로 돌려준다. 이유 코드는 검증에서 버린 항목만 센다.
+
+    유형별 정규화는 분석 유스케이스가 한다(test_analyze_document에서 확인).
+    """
+    items = [
+        make_item(source_text="합성 B", normalized_value="6.5 %", raw_value="6.5 %"),
+        make_item(source_text="합성 C", reference_range="3.5-5.0"),
+        make_item(
+            source_text="합성 D 1정",
+            item_type="MEDICATION",
+            raw_value=None,
+            normalized_value=None,
+            reference_range=None,
+        ),
+        make_item(item_type="SURGERY"),
+    ]
+    recorder = Recorder(body=text_body(make_page_text(items)))
+
+    result = make_extractor(recorder).extract_page(PAGE)
+
+    b, c, d = result.extraction.items
+    assert (b.raw_value, b.normalized_value) == ("6.5 %", "6.5 %")
+    assert (c.normalized_value, c.reference_range) == ("13.5", "3.5-5.0")
+    assert (d.raw_value, d.normalized_value) == (None, None)
+    assert c.source_box == SourceBox(x=124, y=350, width=620, height=176)
+    assert result.issue_counts == {"DROPPED_ENUM": 1}
+
+
+def test_non_object_items_are_dropped_and_counted() -> None:
+    """items 안의 객체가 아닌 값은 그 항목만 버리고 DROPPED_NOT_OBJECT로 센다."""
+    items = ["글자", 3, None, ["목록"], make_item(source_text="합성 A")]
+    recorder = Recorder(body=text_body(make_page_text(items)))
+
+    result = make_extractor(recorder).extract_page(PAGE)
+
+    assert [item.source_text for item in result.extraction.items] == ["합성 A"]
+    assert result.issue_counts == {"DROPPED_NOT_OBJECT": 4}
+
+
+@pytest.mark.parametrize(
+    "document_type", ["SURGERY_NOTE", "lab_result", "", None, 3, ["LAB_RESULT"]]
+)
+def test_invalid_document_type_becomes_unknown(document_type: Any) -> None:
+    """계약에 없는 문서 종류는 UNKNOWN으로 두고 DOCUMENT_TYPE_INVALID로 센다. 원문·항목은 남는다."""
+    page = json.loads(make_output_text())
+    page["document_type"] = document_type
+    recorder = Recorder(body=text_body(json.dumps(page, ensure_ascii=False)))
+
+    result = make_extractor(recorder).extract_page(PAGE)
+
+    assert result.extraction.document_type is DocumentType.UNKNOWN
+    assert result.extraction.raw_text == RAW_TEXT
+    assert len(result.extraction.items) == 1
+    assert result.issue_counts == {"DOCUMENT_TYPE_INVALID": 1}
+
+
+def test_valid_document_type_is_not_counted() -> None:
+    """계약의 UNKNOWN을 그대로 보낸 경우는 이유 코드로 세지 않는다."""
+    page = json.loads(make_output_text())
+    page["document_type"] = "UNKNOWN"
+    recorder = Recorder(body=text_body(json.dumps(page, ensure_ascii=False)))
+
+    result = make_extractor(recorder).extract_page(PAGE)
+
+    assert result.extraction.document_type is DocumentType.UNKNOWN
+    assert result.issue_counts == {}
+
+
+def drop_key(text: str, key: str) -> str:
+    """모델 출력 JSON에서 키 하나를 뺀다."""
+    page = json.loads(text)
+    del page[key]
+    return json.dumps(page, ensure_ascii=False)
+
+
 @pytest.mark.parametrize(
     "body",
     [
         text_body("not json"),
-        text_body(make_output_text(source_text="")),
-        text_body(make_output_text(item_type="SURGERY")),
         text_body(make_output_text(raw_text=None)),
         text_body(make_output_text(raw_text="  ")),
+        text_body(make_page_text([make_item(item_type="SURGERY")], raw_text="")),
+        text_body(make_page_text(["not an object"], raw_text="")),
+        text_body(drop_key(make_output_text(), "document_type")),
+        text_body(drop_key(make_output_text(), "items")),
+        text_body(make_page_text({"a": make_item()})),  # type: ignore[arg-type]
+        text_body(make_page_text("x")),  # type: ignore[arg-type]
         text_body(make_output_text(), output=[]),
         {"status": "completed"},
         ["not", "an", "object"],
     ],
 )
 def test_schema_mismatch(body: Any) -> None:
-    """형식과 다른 출력(원문 없이 항목만 있는 경우 포함)이나 빈 출력은 SCHEMA_MISMATCH다."""
+    """응답 전체 형식이 틀리거나(원문 없이 항목만 있는 경우 포함) 빈 출력은 SCHEMA_MISMATCH다."""
     assert extract_error_code(Recorder(body=body)) is PageExtractionErrorCode.SCHEMA_MISMATCH
 
 
@@ -269,7 +418,7 @@ def test_missing_api_key_makes_no_http_call(api_key: SecretStr | None) -> None:
 @pytest.mark.parametrize(
     ("status_code", "body"),
     [
-        (200, text_body(make_output_text(item_type="SURGERY"))),
+        (200, text_body(make_output_text(raw_text="  "))),
         (401, {"error": {"message": f"Incorrect API key provided: {API_KEY}"}}),
     ],
 )
