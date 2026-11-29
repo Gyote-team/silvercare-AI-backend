@@ -78,7 +78,7 @@ def failed_execution(
             "now": NOW,
         },
     )
-    execution = repository.find_latest(request_id)
+    execution = repository.find_latest(request_id, requested_by_user_id=user_id)
     assert execution is not None
     yield execution
 
@@ -92,9 +92,60 @@ def test_find_latest_returns_highest_execution_no(
     )
     assert second.execution_no == 2
 
-    latest = repository.find_latest(failed_execution.request_id)
+    latest = repository.find_latest(
+        failed_execution.request_id, requested_by_user_id=failed_execution.requested_by_user_id
+    )
 
     assert latest is not None and latest.execution_no == 2
+
+
+def test_same_request_and_retry_key_do_not_cross_requesters(
+    db_session: Session,
+    repository: SqlAlchemyOperationRepository,
+    failed_execution: OperationExecution,
+) -> None:
+    other_user, other_patient = uuid4(), uuid4()
+    db_session.execute(
+        text(
+            "INSERT INTO users (id, account_group_id, name, role)"
+            " VALUES (:id, :id, 'other', 'PATIENT')"
+        ),
+        {"id": other_user},
+    )
+    db_session.execute(
+        text("INSERT INTO patients (id, user_id, invite_code) VALUES (:id, :user, :code)"),
+        {"id": other_patient, "user": other_user, "code": uuid4().hex[:16]},
+    )
+    other = repository.start_initial(
+        request_id=failed_execution.request_id,
+        patient_id=other_patient,
+        requested_by_user_id=other_user,
+        operation_type=OperationType.COMPARISON,
+        target_id=uuid4(),
+        now=NOW,
+    )
+    # A has the higher execution number, but B must still resolve its own latest row.
+    first_retry = repository.append_retry(
+        failed_execution, idempotency_key="shared-key", retry_reason=None, now=NOW
+    )
+    repository.append_retry(first_retry, idempotency_key="a-only", retry_reason=None, now=NOW)
+    other_retry = repository.append_retry(
+        other, idempotency_key="shared-key", retry_reason=None, now=NOW
+    )
+    own_latest = repository.find_latest(
+        failed_execution.request_id, requested_by_user_id=other_user
+    )
+    assert own_latest is not None and own_latest.execution_id == other_retry.execution_id
+    found = repository.find_by_idempotency_key(
+        failed_execution.request_id, "shared-key", requested_by_user_id=other_user
+    )
+    assert found is not None and found.execution_id == other_retry.execution_id
+    # Force the IntegrityError fallback with both users holding the same retry key.
+    reused = repository.append_retry(
+        other, idempotency_key="shared-key", retry_reason=None, now=NOW
+    )
+    assert reused.execution_id == other_retry.execution_id
+    assert reused.requested_by_user_id == other_user
 
 
 def test_append_retry_preserves_previous_execution(
@@ -152,8 +203,16 @@ def test_find_by_idempotency_key(
         failed_execution, idempotency_key="retry-001", retry_reason=None, now=NOW
     )
 
-    found = repository.find_by_idempotency_key(failed_execution.request_id, "retry-001")
-    missing = repository.find_by_idempotency_key(failed_execution.request_id, "retry-없음")
+    found = repository.find_by_idempotency_key(
+        failed_execution.request_id,
+        "retry-001",
+        requested_by_user_id=failed_execution.requested_by_user_id,
+    )
+    missing = repository.find_by_idempotency_key(
+        failed_execution.request_id,
+        "retry-없음",
+        requested_by_user_id=failed_execution.requested_by_user_id,
+    )
 
     assert found is not None and found.execution_no == 2
     assert missing is None

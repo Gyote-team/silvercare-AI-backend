@@ -48,9 +48,13 @@ class OperationStatusUseCase:
     def __init__(self, repository: OperationRepository) -> None:
         self._repository = repository
 
-    def status(self, request_id: str) -> OperationStatusResponse | None:
+    def status(
+        self, request_id: str, *, requested_by_user_id: UUID
+    ) -> OperationStatusResponse | None:
         """그 요청의 최신 실행 상태를 반환한다. 없으면 None이다."""
-        execution = self._repository.find_latest(request_id)
+        execution = self._repository.find_latest(
+            request_id, requested_by_user_id=requested_by_user_id
+        )
         return None if execution is None else _to_status(execution)
 
 
@@ -68,17 +72,21 @@ class RetryOperationUseCase:
         # 새 실행을 남긴 직후 워커를 깨운다. 없으면 워커가 다음 주기에 집는다.
         self._on_enqueued = on_enqueued
 
-    def retry(self, request_id: str, request: RetryOperationRequest) -> RetryOutcome:
+    def retry(
+        self, request_id: str, request: RetryOperationRequest, *, requested_by_user_id: UUID
+    ) -> RetryOutcome:
         """재시도 가능 여부를 검증한 뒤 새 실행을 만든다.
 
         같은 idempotencyKey로 들어온 요청은 새 실행을 만들지 않고 기존 실행을 돌려준다.
         """
         if request.idempotency_key is not None:
-            reused = self._repository.find_by_idempotency_key(request_id, request.idempotency_key)
+            reused = self._repository.find_by_idempotency_key(
+                request_id, request.idempotency_key, requested_by_user_id=requested_by_user_id
+            )
             if reused is not None:
                 return RetryOutcome(response=_to_retry(reused, reused=True))
 
-        latest = self._repository.find_latest(request_id)
+        latest = self._repository.find_latest(request_id, requested_by_user_id=requested_by_user_id)
         if latest is None:
             return RetryOutcome(reason=RetryRejection.NOT_FOUND)
         rejection = self._rejection(latest)

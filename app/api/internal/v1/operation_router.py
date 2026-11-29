@@ -8,7 +8,7 @@ import logging
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
 
 from app.api.internal.v1.ai_result_document_router import require_internal_token
 from app.application.ports.operation_repository import RetryRejection
@@ -36,11 +36,14 @@ _REJECTION_ERRORS: dict[RetryRejection, CommonErrorCode] = {
 @router.get("/ai-operations/{request_id}", response_model=OperationStatusResponse)
 def operation_status(
     request_id: str,
+    requested_by_user_id: Annotated[UUID, Query(alias="requestedByUserId")],
     _: Annotated[None, Depends(require_internal_token)],
     http_request: Request,
 ) -> OperationStatusResponse:
     """그 요청의 최신 실행 상태와 실패 단계를 반환한다."""
-    status = http_request.app.state.operation_status_use_case.status(request_id)
+    status = http_request.app.state.operation_status_use_case.status(
+        request_id, requested_by_user_id=requested_by_user_id
+    )
     if status is None:
         raise ApiError(CommonErrorCode.INVALID_REQUEST)
     return status
@@ -49,12 +52,15 @@ def operation_status(
 @router.post("/ai-operations/{request_id}/retry", response_model=RetryOperationResponse)
 def retry_operation(
     request_id: str,
+    requested_by_user_id: Annotated[UUID, Query(alias="requestedByUserId")],
     request: RetryOperationRequest,
     _: Annotated[None, Depends(require_internal_token)],
     http_request: Request,
 ) -> RetryOperationResponse:
     """실패한 실행에 새 실행 순번을 발급한다. 이전 실행 이력은 그대로 남는다."""
-    outcome = http_request.app.state.retry_operation_use_case.retry(request_id, request)
+    outcome = http_request.app.state.retry_operation_use_case.retry(
+        request_id, request, requested_by_user_id=requested_by_user_id
+    )
     if outcome.response is None:
         reason = outcome.reason or RetryRejection.NOT_FOUND
         raise ApiError(_REJECTION_ERRORS[reason])

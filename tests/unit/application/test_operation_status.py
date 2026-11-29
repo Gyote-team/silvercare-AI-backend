@@ -65,13 +65,25 @@ class FakeRepository:
         self.executions = executions or []
         self.appended: list[OperationExecution] = []
 
-    def find_latest(self, request_id: str) -> OperationExecution | None:
-        matched = [e for e in self.executions if e.request_id == request_id]
+    def find_latest(
+        self, request_id: str, *, requested_by_user_id: UUID
+    ) -> OperationExecution | None:
+        matched = [
+            e
+            for e in self.executions
+            if e.request_id == request_id and e.requested_by_user_id == requested_by_user_id
+        ]
         return max(matched, key=lambda e: e.execution_no) if matched else None
 
-    def find_by_idempotency_key(self, request_id: str, key: str) -> OperationExecution | None:
+    def find_by_idempotency_key(
+        self, request_id: str, key: str, *, requested_by_user_id: UUID
+    ) -> OperationExecution | None:
         for execution in self.executions:
-            if execution.request_id == request_id and execution.idempotency_key == key:
+            if (
+                execution.request_id == request_id
+                and execution.idempotency_key == key
+                and execution.requested_by_user_id == requested_by_user_id
+            ):
                 return execution
         return None
 
@@ -90,6 +102,8 @@ class FakeRepository:
         created = make_execution(
             execution_id=uuid4(),
             request_id=previous.request_id,
+            requested_by_user_id=previous.requested_by_user_id,
+            patient_id=previous.patient_id,
             execution_no=previous.execution_no + 1,
             job_status=JobStatus.QUEUED,
             result_status=None,
@@ -106,18 +120,45 @@ class FakeRepository:
         return created
 
 
+def test_same_request_and_idempotency_keys_are_isolated_by_requester() -> None:
+    other_user = uuid4()
+    other = make_execution(
+        requested_by_user_id=other_user,
+        execution_no=4,
+        job_status=JobStatus.QUEUED,
+        idempotency_key="same-key",
+    )
+    own = make_execution()
+    repository = FakeRepository([other, own])
+    status = OperationStatusUseCase(repository).status("req-001", requested_by_user_id=USER_ID)
+    assert status is not None and status.execution_no == 1
+
+    use_case = RetryOperationUseCase(repository, 3)
+    request = RetryOperationRequest(idempotency_key="same-key")
+    first = use_case.retry("req-001", request, requested_by_user_id=USER_ID)
+    again = use_case.retry("req-001", request, requested_by_user_id=USER_ID)
+    assert first.response is not None and first.response.execution_no == 2
+    assert not first.response.reused
+    assert again.response is not None and again.response.reused
+    assert len(repository.appended) == 1
+    assert repository.appended[0].requested_by_user_id == USER_ID
+
+
 # --- 상태 조회 ---------------------------------------------------------------
 
 
 def test_status_returns_none_when_request_is_unknown() -> None:
-    assert OperationStatusUseCase(FakeRepository()).status("req-없음") is None
+    assert (
+        OperationStatusUseCase(FakeRepository()).status("req-없음", requested_by_user_id=USER_ID)
+        is None
+    )
 
 
 def test_status_exposes_failure_step_and_user_message() -> None:
     """실패 단계와 오류 코드, 사용자 문구를 함께 돌려준다."""
     use_case = OperationStatusUseCase(FakeRepository([make_execution()]))
 
-    status = use_case.status("req-001")
+    status = use_case.status("req-001", requested_by_user_id=USER_ID)
 
     assert status is not None
     assert status.job_status is JobStatus.FAILED
@@ -131,7 +172,7 @@ def test_status_user_message_has_no_internal_detail() -> None:
     """사용자 문구에 모델 이름·예외 이름·단계 코드가 섞이지 않는다."""
     use_case = OperationStatusUseCase(FakeRepository([make_execution()]))
 
-    status = use_case.status("req-001")
+    status = use_case.status("req-001", requested_by_user_id=USER_ID)
 
     assert status is not None and status.user_message is not None
     for leaked in ("gpt", "openai", "Exception", "Error", "AI_GENERATION", "LLM_GENERATION"):
@@ -142,7 +183,7 @@ def test_status_counts_retries_from_execution_no() -> None:
     """첫 실행은 재시도 0회, 두 번째 실행은 1회다."""
     use_case = OperationStatusUseCase(FakeRepository([make_execution(execution_no=3)]))
 
-    status = use_case.status("req-001")
+    status = use_case.status("req-001", requested_by_user_id=USER_ID)
 
     assert status is not None
     assert (status.execution_no, status.retry_count) == (3, 2)
@@ -159,7 +200,7 @@ def test_status_builds_original_resource_url_per_operation_type() -> None:
         repository = FakeRepository(
             [make_execution(operation_type=operation_type, target_id=target)]
         )
-        status = OperationStatusUseCase(repository).status("req-001")
+        status = OperationStatusUseCase(repository).status("req-001", requested_by_user_id=USER_ID)
         assert status is not None
         assert status.original_resource_url == f"{prefix}{target}"
 
@@ -167,7 +208,7 @@ def test_status_builds_original_resource_url_per_operation_type() -> None:
 def test_status_omits_resource_url_without_target() -> None:
     repository = FakeRepository([make_execution(target_id=None)])
 
-    status = OperationStatusUseCase(repository).status("req-001")
+    status = OperationStatusUseCase(repository).status("req-001", requested_by_user_id=USER_ID)
 
     assert status is not None and status.original_resource_url is None
 
@@ -178,7 +219,7 @@ def test_status_marks_non_retryable_code_as_not_retryable() -> None:
         [make_execution(error_code=AnalysisErrorCode.ACCESS_DENIED, retryable=True)]
     )
 
-    status = OperationStatusUseCase(repository).status("req-001")
+    status = OperationStatusUseCase(repository).status("req-001", requested_by_user_id=USER_ID)
 
     assert status is not None and status.retryable is False
 
@@ -188,7 +229,7 @@ def test_status_of_running_execution_is_not_retryable() -> None:
         [make_execution(job_status=JobStatus.RUNNING, failed_step=None, error_code=None)]
     )
 
-    status = OperationStatusUseCase(repository).status("req-001")
+    status = OperationStatusUseCase(repository).status("req-001", requested_by_user_id=USER_ID)
 
     assert status is not None
     assert status.retryable is False
@@ -204,7 +245,9 @@ def test_retry_issues_next_execution_no_and_keeps_history() -> None:
     repository = FakeRepository([previous])
     use_case = RetryOperationUseCase(repository, max_retries=3)
 
-    outcome = use_case.retry("req-001", RetryOperationRequest(retry_reason="AI_TIMEOUT"))
+    outcome = use_case.retry(
+        "req-001", RetryOperationRequest(retry_reason="AI_TIMEOUT"), requested_by_user_id=USER_ID
+    )
 
     assert outcome.response is not None
     assert outcome.response.execution_no == 2
@@ -222,7 +265,9 @@ def test_retry_with_same_idempotency_key_reuses_existing_execution() -> None:
     repository = FakeRepository([make_execution(), existing])
     use_case = RetryOperationUseCase(repository, max_retries=3)
 
-    outcome = use_case.retry("req-001", RetryOperationRequest(idempotency_key="retry-001"))
+    outcome = use_case.retry(
+        "req-001", RetryOperationRequest(idempotency_key="retry-001"), requested_by_user_id=USER_ID
+    )
 
     assert outcome.response is not None
     assert outcome.response.execution_no == 2
@@ -233,7 +278,7 @@ def test_retry_with_same_idempotency_key_reuses_existing_execution() -> None:
 def test_retry_rejects_unknown_request() -> None:
     use_case = RetryOperationUseCase(FakeRepository(), max_retries=3)
 
-    outcome = use_case.retry("req-없음", RetryOperationRequest())
+    outcome = use_case.retry("req-없음", RetryOperationRequest(), requested_by_user_id=USER_ID)
 
     assert outcome.response is None
     assert outcome.reason is RetryRejection.NOT_FOUND
@@ -247,7 +292,7 @@ def test_retry_rejects_execution_that_did_not_fail(job_status: JobStatus) -> Non
     repository = FakeRepository([make_execution(job_status=job_status)])
     use_case = RetryOperationUseCase(repository, max_retries=3)
 
-    outcome = use_case.retry("req-001", RetryOperationRequest())
+    outcome = use_case.retry("req-001", RetryOperationRequest(), requested_by_user_id=USER_ID)
 
     assert outcome.reason is RetryRejection.NOT_FAILED
     assert repository.appended == []
@@ -257,7 +302,7 @@ def test_retry_rejects_non_retryable_flag() -> None:
     repository = FakeRepository([make_execution(retryable=False)])
 
     outcome = RetryOperationUseCase(repository, max_retries=3).retry(
-        "req-001", RetryOperationRequest()
+        "req-001", RetryOperationRequest(), requested_by_user_id=USER_ID
     )
 
     assert outcome.reason is RetryRejection.NOT_RETRYABLE
@@ -276,7 +321,7 @@ def test_retry_rejects_non_retryable_error_codes(error_code: AnalysisErrorCode) 
     repository = FakeRepository([make_execution(error_code=error_code, retryable=True)])
 
     outcome = RetryOperationUseCase(repository, max_retries=3).retry(
-        "req-001", RetryOperationRequest()
+        "req-001", RetryOperationRequest(), requested_by_user_id=USER_ID
     )
 
     assert outcome.reason is RetryRejection.NOT_RETRYABLE
@@ -288,7 +333,7 @@ def test_retry_rejects_when_max_retries_reached() -> None:
     repository = FakeRepository([make_execution(execution_no=4)])
 
     outcome = RetryOperationUseCase(repository, max_retries=3).retry(
-        "req-001", RetryOperationRequest()
+        "req-001", RetryOperationRequest(), requested_by_user_id=USER_ID
     )
 
     assert outcome.reason is RetryRejection.MAX_RETRIES_EXCEEDED
@@ -299,7 +344,7 @@ def test_retry_allows_last_attempt_within_limit() -> None:
     repository = FakeRepository([make_execution(execution_no=3)])
 
     outcome = RetryOperationUseCase(repository, max_retries=3).retry(
-        "req-001", RetryOperationRequest()
+        "req-001", RetryOperationRequest(), requested_by_user_id=USER_ID
     )
 
     assert outcome.response is not None and outcome.response.execution_no == 4
@@ -309,7 +354,7 @@ def test_retry_with_zero_limit_blocks_every_retry() -> None:
     repository = FakeRepository([make_execution()])
 
     outcome = RetryOperationUseCase(repository, max_retries=0).retry(
-        "req-001", RetryOperationRequest()
+        "req-001", RetryOperationRequest(), requested_by_user_id=USER_ID
     )
 
     assert outcome.reason is RetryRejection.MAX_RETRIES_EXCEEDED

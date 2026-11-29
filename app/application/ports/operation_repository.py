@@ -47,11 +47,15 @@ class RetryRejection(StrEnum):
 class OperationRepository(Protocol):
     """실행 이력 저장소 인터페이스."""
 
-    def find_latest(self, request_id: str) -> OperationExecution | None:
+    def find_latest(
+        self, request_id: str, *, requested_by_user_id: UUID
+    ) -> OperationExecution | None:
         """그 요청의 가장 최근 실행을 반환한다. 없으면 None이다."""
         ...
 
-    def find_by_idempotency_key(self, request_id: str, key: str) -> OperationExecution | None:
+    def find_by_idempotency_key(
+        self, request_id: str, key: str, *, requested_by_user_id: UUID
+    ) -> OperationExecution | None:
         """같은 키로 이미 만든 실행이 있으면 반환한다."""
         ...
 

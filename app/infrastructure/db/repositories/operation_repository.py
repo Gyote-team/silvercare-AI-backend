@@ -19,24 +19,32 @@ class SqlAlchemyOperationRepository:
     def __init__(self, session_factory: sessionmaker[Session]) -> None:
         self._session_factory = session_factory
 
-    def find_latest(self, request_id: str) -> OperationExecution | None:
+    def find_latest(
+        self, request_id: str, *, requested_by_user_id: UUID
+    ) -> OperationExecution | None:
         """execution_no가 가장 큰 실행을 반환한다."""
         with self._session_factory() as session:
             row = session.execute(
                 select(AiOperationExecutionModel)
-                .where(AiOperationExecutionModel.request_id == request_id)
+                .where(
+                    AiOperationExecutionModel.request_id == request_id,
+                    AiOperationExecutionModel.requested_by_user_id == requested_by_user_id,
+                )
                 .order_by(AiOperationExecutionModel.execution_no.desc())
                 .limit(1)
             ).scalar_one_or_none()
             return None if row is None else _to_execution(row)
 
-    def find_by_idempotency_key(self, request_id: str, key: str) -> OperationExecution | None:
+    def find_by_idempotency_key(
+        self, request_id: str, key: str, *, requested_by_user_id: UUID
+    ) -> OperationExecution | None:
         """같은 요청에서 같은 키로 만든 실행을 반환한다."""
         with self._session_factory() as session:
             row = session.execute(
                 select(AiOperationExecutionModel).where(
                     AiOperationExecutionModel.request_id == request_id,
                     AiOperationExecutionModel.idempotency_key == key,
+                    AiOperationExecutionModel.requested_by_user_id == requested_by_user_id,
                 )
             ).scalar_one_or_none()
             return None if row is None else _to_execution(row)
@@ -177,10 +185,16 @@ class SqlAlchemyOperationRepository:
                 session.rollback()
                 existing = None
                 if idempotency_key is not None:
-                    existing = self.find_by_idempotency_key(previous.request_id, idempotency_key)
+                    existing = self.find_by_idempotency_key(
+                        previous.request_id,
+                        idempotency_key,
+                        requested_by_user_id=previous.requested_by_user_id,
+                    )
                 if existing is None:
                     # execution_no 경합이면 다음 번호로 다시 시도하지 않고 최신 실행을 돌려준다.
-                    existing = self.find_latest(previous.request_id)
+                    existing = self.find_latest(
+                        previous.request_id, requested_by_user_id=previous.requested_by_user_id
+                    )
                 if existing is None:
                     raise
                 return existing
