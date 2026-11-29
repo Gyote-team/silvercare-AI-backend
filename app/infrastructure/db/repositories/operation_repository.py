@@ -70,7 +70,19 @@ class SqlAlchemyOperationRepository:
         (request_id, execution_no) 유니크 제약이 중복을 막으므로, 같은 요청이
         동시에 두 번 들어와도 행은 한 건만 남는다.
         """
-        existing = self.find_latest(request_id)
+        # request_id는 클라이언트 멱등 키이므로 사용자 간 전역 유일하지 않다.
+        # 다른 사용자가 같은 값을 보낸 경우 기존 실행을 재사용하면 안 된다.
+        with self._session_factory() as session:
+            existing_row = session.execute(
+                select(AiOperationExecutionModel)
+                .where(
+                    AiOperationExecutionModel.request_id == request_id,
+                    AiOperationExecutionModel.requested_by_user_id == requested_by_user_id,
+                )
+                .order_by(AiOperationExecutionModel.execution_no.desc())
+                .limit(1)
+            ).scalar_one_or_none()
+            existing = None if existing_row is None else _to_execution(existing_row)
         if existing is not None:
             return existing
         row = AiOperationExecutionModel(
@@ -103,7 +115,17 @@ class SqlAlchemyOperationRepository:
                 session.commit()
             except IntegrityError:
                 session.rollback()
-                raced = self.find_latest(request_id)
+                with self._session_factory() as raced_session:
+                    raced_row = raced_session.execute(
+                        select(AiOperationExecutionModel)
+                        .where(
+                            AiOperationExecutionModel.request_id == request_id,
+                            AiOperationExecutionModel.requested_by_user_id == requested_by_user_id,
+                        )
+                        .order_by(AiOperationExecutionModel.execution_no.desc())
+                        .limit(1)
+                    ).scalar_one_or_none()
+                    raced = None if raced_row is None else _to_execution(raced_row)
                 if raced is None:
                     raise
                 return raced
