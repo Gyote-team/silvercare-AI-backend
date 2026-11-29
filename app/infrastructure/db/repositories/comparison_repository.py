@@ -166,8 +166,15 @@ class SqlAlchemyComparisonRepository:
                     ComparisonItemModel.comparison_id == comparison_id
                 )
             )
+            item_models = []
             for record in items:
-                session.add(_to_item_model(comparison_id, record, now))
+                item_models.append(_to_item_model(comparison_id, record, now))
+            session.add_all(item_models)
+            # Citation 모델에는 관계 객체가 아니라 비교 항목 ID만 담긴다. 먼저 flush해
+            # FK 부모 행을 보장하지 않으면 PostgreSQL executemany 순서에서 인용문이 먼저
+            # INSERT될 수 있다.
+            session.flush()
+            for record in items:
                 for side, source in (
                     ("PREVIOUS", record.previous),
                     ("CURRENT", record.current),
