@@ -25,6 +25,9 @@ from app.infrastructure.db.models.comparison import (
 # 검색에 쓸 수 있는 문서 상태. 분석이 끝나 항목이 저장된 상태만 받는다.
 _USABLE_DOCUMENT_STATUSES = frozenset({"READY", "NEEDS_REVIEW"})
 
+# comparisons.excluded_reasons 칼럼 길이다.
+_EXCLUDED_REASONS_MAX_LENGTH = 500
+
 # 요청된 문서를 분류한다. 최신 성공 분석 한 건만 본다.
 _CLASSIFY_DOCUMENTS = text(
     """
@@ -212,7 +215,7 @@ class SqlAlchemyComparisonRepository:
                 "job_status": JobStatus.SUCCEEDED.value,
                 "result_status": result_status.value,
                 "excluded_item_count": excluded_item_count,
-                "excluded_reasons": list(excluded_reasons) or None,
+                "excluded_reasons": _join_reasons(excluded_reasons),
                 "progress": 100,
                 "failed_step": None,
                 "error_code": None,
@@ -304,6 +307,26 @@ class SqlAlchemyComparisonRepository:
                 .values(**values, updated_at=now, version=ComparisonModel.version + 1)
             )
             session.commit()
+
+
+def _join_reasons(reasons: tuple[str, ...]) -> str | None:
+    """제외 사유를 쉼표로 이어 담는다. 칼럼 길이를 넘기면 뒤를 자른다.
+
+    사유는 enum 코드뿐이라 값에 쉼표가 들어가지 않는다. 코드 수가 고정이라 길이를
+    넘길 일은 사실상 없지만, 넘겨서 저장이 실패하면 비교 결과 전체가 날아가므로 자른다.
+    """
+    if not reasons:
+        return None
+    joined = ",".join(reasons)
+    if len(joined) <= _EXCLUDED_REASONS_MAX_LENGTH:
+        return joined
+    kept: list[str] = []
+    for reason in reasons:
+        candidate = ",".join([*kept, reason])
+        if len(candidate) > _EXCLUDED_REASONS_MAX_LENGTH:
+            break
+        kept.append(reason)
+    return ",".join(kept) or None
 
 
 def _to_item_model(

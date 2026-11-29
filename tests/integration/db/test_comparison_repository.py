@@ -354,7 +354,7 @@ def test_mark_result_records_completeness(
     ).one()
     assert (row.job_status, row.result_status) == ("SUCCEEDED", "PARTIAL")
     assert row.excluded_item_count == 2
-    assert row.excluded_reasons == ["UNIT_NOT_COMPARABLE"]
+    assert row.excluded_reasons == "UNIT_NOT_COMPARABLE"
     assert (row.error_code, row.failed_step) == (None, None)
     assert row.completed_at is not None
 

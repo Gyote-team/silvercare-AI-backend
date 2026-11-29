@@ -2,11 +2,10 @@
 
 from datetime import datetime
 from decimal import Decimal
-from typing import Any
 from uuid import UUID
 
 from sqlalchemy import Boolean, ForeignKey, Integer, Numeric, String, Text, Uuid, func
-from sqlalchemy.dialects.postgresql import JSONB, TIMESTAMP
+from sqlalchemy.dialects.postgresql import TIMESTAMP
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.infrastructure.db.models.base import Base
@@ -27,7 +26,8 @@ class ComparisonModel(Base):
     job_status: Mapped[str] = mapped_column(String(20))
     result_status: Mapped[str | None] = mapped_column(String(20))
     excluded_item_count: Mapped[int] = mapped_column(Integer)
-    excluded_reasons: Mapped[list[Any] | None] = mapped_column(JSONB(none_as_null=True))
+    # 제외 사유 코드를 쉼표로 이어 담는다. Spring 엔티티가 그대로 읽는다.
+    excluded_reasons: Mapped[str | None] = mapped_column(String(500))
     current_step: Mapped[str | None] = mapped_column(String(50))
     progress: Mapped[int | None] = mapped_column(Integer)
     failed_step: Mapped[str | None] = mapped_column(String(100))
