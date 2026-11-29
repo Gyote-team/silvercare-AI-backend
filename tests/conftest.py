@@ -8,11 +8,12 @@ from app.core.config import Settings
 
 @pytest.fixture(autouse=True)
 def _disable_resume_on_startup(monkeypatch: pytest.MonkeyPatch) -> None:
-    """lifespan을 실행하는 테스트가 .env의 실제 DB에서 남은 분석을 조회·실행하지 않게 끈다.
+    """lifespan을 실행하는 테스트가 .env의 실제 DB에서 남은 분석·재시도를 집어가지 않게 끈다.
 
     환경 변수가 .env보다 우선이라 Settings()를 직접 만드는 테스트에도 적용된다.
     """
     monkeypatch.setenv("DOCUMENT_ANALYSIS_RESUME_ON_STARTUP", "false")
+    monkeypatch.setenv("OPERATION_RETRY_WORKER_ENABLED", "false")
 
 
 @pytest.fixture
