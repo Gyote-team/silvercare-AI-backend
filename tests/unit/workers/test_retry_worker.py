@@ -1,5 +1,6 @@
 """재시도 워커 테스트. 선점·성공·실패·handler 없음 경로를 검증한다."""
 
+import threading
 from datetime import UTC, datetime
 from uuid import uuid4
 
@@ -14,6 +15,7 @@ from app.domain.operation.status import (
 from app.workers.retry_worker import (
     RetryHandlerError,
     RetryOutcomeValue,
+    run_loop,
     run_once,
 )
 
@@ -204,3 +206,116 @@ def test_run_once_continues_after_one_failure() -> None:
     assert finished == 2
     assert calls == [first, second]
     assert len(repository.failed) == 1 and len(repository.succeeded) == 1
+
+
+class DrainingRepository(SpyRepository):
+    """집은 실행을 큐에서 빼는 가짜 저장소. 루프가 같은 행을 반복 집지 않게 한다."""
+
+    def __init__(self) -> None:
+        super().__init__([])
+        self.lock = threading.Lock()
+        self.claim_calls = 0
+        self.fail_first_claim = False
+
+    def enqueue(self, execution: OperationExecution) -> None:
+        with self.lock:
+            self._queued.append(execution)
+
+    def claim_queued(self, limit: int, now: datetime) -> list[OperationExecution]:
+        with self.lock:
+            self.claim_calls += 1
+            if self.fail_first_claim and self.claim_calls == 1:
+                raise RuntimeError("일시적인 연결 끊김")
+            taken = self._queued[:limit]
+            del self._queued[:limit]
+        return taken
+
+
+def run_worker(repository: SpyRepository, handlers: dict) -> tuple:
+    """테스트용으로 워커 루프를 스레드에서 띄운다."""
+    wake = threading.Event()
+    stop = threading.Event()
+    worker = threading.Thread(
+        target=run_loop,
+        args=(repository, handlers),
+        kwargs={
+            "batch_size": 10,
+            "poll_interval_seconds": 0.01,
+            "wake": wake,
+            "stop": stop,
+        },
+        daemon=True,
+    )
+    worker.start()
+    return worker, wake, stop
+
+
+def test_run_loop_picks_up_a_retry_enqueued_after_start() -> None:
+    """기동 뒤에 들어온 재시도도 서버를 다시 켜지 않고 처리돼야 한다."""
+    repository = DrainingRepository()
+    done = threading.Event()
+
+    def handler(_: OperationExecution) -> RetryOutcomeValue:
+        done.set()
+        return RetryOutcomeValue(ResultStatus.COMPLETE)
+
+    worker, wake, stop = run_worker(repository, {OperationType.COMPARISON: handler})
+    try:
+        # 기동 직후에는 집을 것이 없다. 이제 재시도 API가 남긴 것처럼 넣고 깨운다.
+        repository.enqueue(make_queued())
+        wake.set()
+        assert done.wait(2.0), "뒤늦게 들어온 재시도가 처리되지 않았다"
+        assert len(repository.succeeded) == 1
+    finally:
+        stop.set()
+        wake.set()
+        worker.join(2.0)
+    assert not worker.is_alive(), "멈춤 신호를 받고도 워커가 끝나지 않았다"
+
+
+def test_run_loop_survives_a_repository_failure() -> None:
+    """DB가 잠깐 끊겨도 워커가 죽지 않고 다음 주기에 다시 집어야 한다."""
+    repository = DrainingRepository()
+    repository.fail_first_claim = True
+    done = threading.Event()
+
+    def handler(_: OperationExecution) -> RetryOutcomeValue:
+        done.set()
+        return RetryOutcomeValue(ResultStatus.COMPLETE)
+
+    worker, wake, stop = run_worker(repository, {OperationType.COMPARISON: handler})
+    try:
+        repository.enqueue(make_queued())
+        assert done.wait(2.0), "첫 주기 오류 뒤에 워커가 멈췄다"
+    finally:
+        stop.set()
+        wake.set()
+        worker.join(2.0)
+    assert repository.claim_calls >= 2
+
+
+def test_run_loop_picks_up_when_handler_is_registered_later() -> None:
+    """파이프라인이 늦게 붙어도 대기 중인 재시도가 그때 집혀야 한다."""
+    repository = DrainingRepository()
+    handlers: dict = {}
+    done = threading.Event()
+
+    def handler(_: OperationExecution) -> RetryOutcomeValue:
+        done.set()
+        return RetryOutcomeValue(ResultStatus.COMPLETE)
+
+    worker, wake, stop = run_worker(repository, handlers)
+    try:
+        repository.enqueue(make_queued())
+        wake.set()
+        # handler가 없으니 실패로 바뀌지 않고 대기로 돌아간다.
+        assert not done.wait(0.2)
+        assert repository.released
+        repository.enqueue(make_queued())
+        handlers[OperationType.COMPARISON] = handler
+        wake.set()
+        assert done.wait(2.0), "handler 등록 뒤에도 재시도가 집히지 않았다"
+    finally:
+        stop.set()
+        wake.set()
+        worker.join(2.0)

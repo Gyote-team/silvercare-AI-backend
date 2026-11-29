@@ -55,6 +55,61 @@ class SqlAlchemyOperationRepository:
             ).scalar_one_or_none()
             return None if row is None else _to_execution(row)
 
+    def start_initial(
+        self,
+        *,
+        request_id: str,
+        patient_id: UUID,
+        requested_by_user_id: UUID,
+        operation_type: OperationType,
+        target_id: UUID | None,
+        now: datetime,
+    ) -> OperationExecution:
+        """최초 실행을 RUNNING으로 남긴다. 이미 있으면 그 실행을 돌려준다.
+
+        (request_id, execution_no) 유니크 제약이 중복을 막으므로, 같은 요청이
+        동시에 두 번 들어와도 행은 한 건만 남는다.
+        """
+        existing = self.find_latest(request_id)
+        if existing is not None:
+            return existing
+        row = AiOperationExecutionModel(
+            id=uuid4(),
+            request_id=request_id,
+            execution_no=1,
+            patient_id=patient_id,
+            requested_by_user_id=requested_by_user_id,
+            operation_type=operation_type.value,
+            target_id=target_id,
+            job_status=JobStatus.RUNNING.value,
+            result_status=None,
+            current_step=None,
+            progress=None,
+            failed_step=None,
+            error_code=None,
+            retryable=False,
+            missing_evidence_types=None,
+            available_actions=None,
+            retry_reason=None,
+            idempotency_key=None,
+            created_at=now,
+            updated_at=now,
+            completed_at=None,
+            version=0,
+        )
+        with self._session_factory() as session:
+            session.add(row)
+            try:
+                session.commit()
+            except IntegrityError:
+                session.rollback()
+                raced = self.find_latest(request_id)
+                if raced is None:
+                    raise
+                return raced
+            session.refresh(row)
+            return _to_execution(row)
+
     def append_retry(
         self,
         previous: OperationExecution,

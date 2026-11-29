@@ -59,6 +59,23 @@ class OperationRepository(Protocol):
         """결과 문서의 가장 최근 실행을 반환한다. 없으면 None이다."""
         ...
 
+    def start_initial(
+        self,
+        *,
+        request_id: str,
+        patient_id: UUID,
+        requested_by_user_id: UUID,
+        operation_type: OperationType,
+        target_id: UUID | None,
+        now: datetime,
+    ) -> OperationExecution:
+        """최초 실행(execution_no=1)을 RUNNING으로 남긴다.
+
+        이미 있으면 새로 만들지 않고 그 실행을 돌려준다. 상태 조회와 재시도가 이
+        행을 먼저 찾기 때문에, 최초 처리도 이 행을 남겨야 공통 경로에 들어온다.
+        """
+        ...
+
     def append_retry(
         self,
         previous: OperationExecution,

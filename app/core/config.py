@@ -65,6 +65,9 @@ class Settings(BaseSettings):
     operation_max_retries: int = Field(default=3, ge=0, le=10)
     operation_retry_worker_enabled: bool = True
     operation_retry_batch_size: int = Field(default=10, gt=0, le=100)
+    # 워커가 대기 중인 재시도를 다시 확인하는 주기다. 재시도 API가 즉시 깨우므로
+    # 이 주기는 다른 프로세스가 남긴 실행과 기동 전에 쌓인 실행을 위한 것이다.
+    operation_retry_poll_interval_seconds: float = 5.0
 
     @model_validator(mode="after")
     def validate_stt_lease(self):
