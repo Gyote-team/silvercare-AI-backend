@@ -43,3 +43,32 @@ def test_resume_is_submitted_only_when_enabled(
         if expected_calls:
             assert called.wait(5)
         assert calls == [app.state.document_analysis_executor] * expected_calls
+
+
+def test_retry_worker_uses_executor_separate_from_document_analysis(
+    monkeypatch: pytest.MonkeyPatch, test_settings: Settings
+) -> None:
+    """상주 재시도 워커가 문서 분석 executor의 슬롯을 점유하지 않는다."""
+    finished = threading.Event()
+
+    def fake_retry_loop(
+        _repository,
+        _handlers,
+        *,
+        batch_size: int,
+        poll_interval_seconds: float,
+        wake: threading.Event,
+        stop: threading.Event,
+    ) -> None:
+        finished.set()
+        stop.wait(5)
+
+    values = test_settings.model_dump()
+    values["operation_retry_worker_enabled"] = True
+    monkeypatch.setattr("app.main.get_settings", lambda: Settings(**values))
+    monkeypatch.setattr("app.main.OpenAiCompatibleLlmClient", FakeClient)
+    monkeypatch.setattr("app.main.run_retry_loop", fake_retry_loop)
+
+    with TestClient(app):
+        assert finished.wait(5)
+        assert app.state.operation_retry_executor is not app.state.document_analysis_executor
