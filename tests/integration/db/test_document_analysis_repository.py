@@ -2,7 +2,7 @@
 
 import threading
 from collections.abc import Iterator, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID, uuid4
 
@@ -173,12 +173,20 @@ def test_find_target_returns_document_and_latest_analysis(
         ),
         {"id": newer_analysis_id, "document_id": document_id},
     )
+    db_session.execute(
+        text(
+            "UPDATE visits SET visited_on = DATE '2026-12-20'"
+            " WHERE id = (SELECT visit_id FROM documents WHERE id = :id)"
+        ),
+        {"id": document_id},
+    )
 
     assert repository.find_target(document_id) == AnalysisTarget(
         document_id=document_id,
         analysis_id=newer_analysis_id,
         storage_key=f"documents/{document_id}/original.pdf",
         mime_type="application/pdf",
+        visited_on=date(2026, 12, 20),
     )
 
 

@@ -1,6 +1,7 @@
 """페이지 PNG 한 장에서 추출 결과를 얻는 VLM 포트와 결과 형식, 예외를 정의한다."""
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Protocol
 
@@ -45,10 +46,15 @@ class VlmUsage:
 
 @dataclass(frozen=True)
 class PageExtractionResult:
-    """페이지 한 장의 추출 결과와 그 호출의 사용량."""
+    """페이지 한 장의 추출 결과와 그 호출의 사용량.
+
+    issue_counts는 응답 검증에서 버린 항목(DROPPED_*)과 계약에 없는 문서 종류를 이유 코드별로 센
+    값이다. 원문은 담지 않는다. 유형별 정규화는 분석 유스케이스가 한다.
+    """
 
     extraction: PageExtraction
     usage: VlmUsage
+    issue_counts: Mapping[str, int] = field(default_factory=dict)
 
 
 class PageExtractor(Protocol):

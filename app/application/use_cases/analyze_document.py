@@ -4,6 +4,7 @@
 """
 
 import logging
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -28,6 +29,11 @@ from app.application.ports.page_extractor import (
     VlmUsage,
 )
 from app.domain.document.document_analysis import AnalysisFailure, DocumentStatus
+from app.domain.document.page_extraction import (
+    PageExtraction,
+    normalize_item,
+    normalize_schedule,
+)
 from app.domain.document.page_split import PageSplitError
 from app.domain.operation.error_code import AnalysisErrorCode, FailedStep
 from app.pipelines.documents.steps.extract_pages import PageExtractionOutcome, extract_pages
@@ -37,6 +43,8 @@ from app.pipelines.documents.steps.save_rendered_pages import save_rendered_page
 logger = logging.getLogger(__name__)
 
 _UNEXPECTED_DETAIL_CODE = "UNEXPECTED_ERROR"
+# 검증에서 항목을 버린 이유 코드의 앞부분. 추출기가 DROPPED_MISSING처럼 붙인다.
+_DROPPED_PREFIX = "DROPPED_"
 
 # 저장소 예외 → (error_message에 넣는 세부 코드, retryable).
 # FC-15에 저장 실패 전용 값이 없어 모두 OBJECT_FETCH_FAILED / OBJECT_FETCH로 기록한다.
@@ -204,22 +212,50 @@ def _record_outcomes(
         return _record_failure(repository, target, started_at, failure)
 
     usages = tuple(result.usage for result in succeeded.values())
-    status = DocumentStatus.READY if len(succeeded) == page_count else DocumentStatus.NEEDS_REVIEW
+    # 성공한 페이지에서 버린 항목이 있으면 사람이 확인해야 한다(노션 FC-08-02 일부 실패).
+    # 항목을 전부 버려도 원문은 남아 청킹할 수 있으므로 FAILED가 아니라 NEEDS_REVIEW다.
+    # 정규화 실패와 DOCUMENT_TYPE_INVALID는 항목이 남아 있어 상태에 넣지 않는다.
+    dropped_items = any(
+        code.startswith(_DROPPED_PREFIX) and count > 0
+        for result in succeeded.values()
+        for code, count in result.issue_counts.items()
+    )
+    all_pages_clean = len(succeeded) == page_count and not dropped_items
+    status = DocumentStatus.READY if all_pages_clean else DocumentStatus.NEEDS_REVIEW
+    issue_counts: Counter[str] = Counter()
+    extractions: dict[int, PageExtraction] = {}
+    for page_no, result in succeeded.items():
+        # 추출기는 검증에서 버린 항목(DROPPED_*)과 DOCUMENT_TYPE_INVALID만 센다.
+        # 유형별 정규화는 어느 추출기를 써도 같게 여기서만 하고 그 이유 코드도 여기서 센다.
+        issue_counts.update(result.issue_counts)
+        raw_text = result.extraction.raw_text
+        items = []
+        for item in result.extraction.items:
+            normalized, item_issues = normalize_item(item, raw_text)
+            # 일정 날짜는 진료일이 있어야 환산할 수 있다.
+            normalized, schedule_issues = normalize_schedule(normalized, target.visited_on)
+            issue_counts.update(item_issues + schedule_issues)
+            items.append(normalized)
+        extractions[page_no] = result.extraction.model_copy(update={"items": items})
+    # 예: "DROPPED_MISSING=1,LAB_VALUE_NOT_NUMERIC=2". 원문 없이 코드와 개수만 로그에 남긴다.
+    # document_analyses.error_message에는 넣지 않는다. 그 칸은 실패 기록에만 쓴다.
+    issues = ",".join(f"{code}={count}" for code, count in sorted(issue_counts.items())) or None
     saved = repository.save_result(
         target,
         started_at,
         status,
-        {page_no: result.extraction for page_no, result in succeeded.items()},
+        extractions,
         usages[0].model_name,
         datetime.now(UTC),
     )
     logger.info(
-        "분석 완료: document_id=%s, analysis_id=%s, status=%s, pages=%d/%d",
+        "분석 완료: document_id=%s, analysis_id=%s, status=%s, pages=%d/%d, issues=%s",
         target.document_id,
         target.analysis_id,
         status if saved else None,
         len(succeeded),
         page_count,
+        issues,
     )
     return DocumentAnalysisResult(document_status=status if saved else None, usages=usages)
 
