@@ -4,6 +4,7 @@ openai SDK 없이 httpx로 직접 부른다. 재시도는 하지 않는다(Retry
 """
 
 import base64
+from collections import Counter
 from typing import Any
 
 import httpx
@@ -17,7 +18,12 @@ from app.application.ports.page_extractor import (
 )
 from app.core.config import Settings
 from app.domain.document.document_page import RENDERED_PAGE_MIME_TYPE
-from app.domain.document.page_extraction import ExtractedItem, NormalizedBox, PageExtraction
+from app.domain.document.page_extraction import (
+    DocumentType,
+    ExtractedItem,
+    NormalizedBox,
+    PageExtraction,
+)
 from app.domain.document.page_split import PageImage
 from app.infrastructure.providers.llm.prompt_loader import load_prompt
 
@@ -40,6 +46,17 @@ class _WirePage(PageExtraction):
     """VLM 응답의 페이지 결과. 이 모델의 JSON 스키마를 구조화 출력 형식으로 보낸다."""
 
     items: list[_WireItem]
+
+
+class _WireEnvelope(PageExtraction):
+    """응답을 읽을 때 쓰는 페이지 결과. 문서 종류와 항목은 페이지를 버리지 않게 따로 검증한다.
+
+    원문 마스킹과 '원문 없이 항목만 있으면 실패' 검사는 PageExtraction 것을 그대로 쓴다.
+    키가 없거나 items가 목록이 아니면 페이지 실패다.
+    """
+
+    document_type: Any
+    items: list[Any]
 
 
 class OpenAIPageExtractor:
@@ -78,10 +95,13 @@ class OpenAIPageExtractor:
         if not api_key:
             raise PageExtractionError(PageExtractionErrorCode.MISSING_API_KEY)
         body = self._post(api_key, self._request_body(page))
-        wire_page = _parse_output(body)
+        envelope = _parse_output(body)
+        items, issue_counts = _validate_items(envelope.items)
+        document_type = _document_type(envelope.document_type, issue_counts)
         return PageExtractionResult(
-            extraction=_to_pixel_page(wire_page, page),
+            extraction=_to_pixel_page(document_type, envelope.raw_text, items, page),
             usage=self._usage(body),
+            issue_counts=issue_counts,
         )
 
     def close(self) -> None:
@@ -159,7 +179,7 @@ class OpenAIPageExtractor:
         )
 
 
-def _parse_output(body: dict[str, Any]) -> _WirePage:
+def _parse_output(body: dict[str, Any]) -> _WireEnvelope:
     if body.get("status") != "completed":
         raise PageExtractionError(PageExtractionErrorCode.INCOMPLETE)
     # 검증 오류에는 문서 원문이 들어 있으므로 from None으로 끊는다.
@@ -173,26 +193,52 @@ def _parse_output(body: dict[str, Any]) -> _WirePage:
         if any(content["type"] == "refusal" for content in contents):
             raise PageExtractionError(PageExtractionErrorCode.REFUSED)
         text = "".join(c["text"] for c in contents if c["type"] == "output_text")
-        return _WirePage.model_validate_json(text)
+        return _WireEnvelope.model_validate_json(text)
     except (KeyError, TypeError, ValidationError):
         raise PageExtractionError(PageExtractionErrorCode.SCHEMA_MISMATCH) from None
 
 
-def _to_pixel_page(wire_page: _WirePage, page: PageImage) -> PageExtraction:
+def _document_type(value: Any, issue_counts: Counter[str]) -> DocumentType:
+    """계약에 없는 문서 종류는 UNKNOWN으로 두고 이유 코드를 센다(노션 FC-08-01-01)."""
+    try:
+        return DocumentType(value)
+    except (ValueError, TypeError):
+        issue_counts["DOCUMENT_TYPE_INVALID"] += 1
+        return DocumentType.UNKNOWN
+
+
+def _validate_items(raw_items: list[Any]) -> tuple[list[_WireItem], Counter[str]]:
+    """항목을 하나씩 검증한다. 틀린 항목은 버리고 첫 오류의 종류를 이유 코드로 센다."""
+    items: list[_WireItem] = []
+    issue_counts: Counter[str] = Counter()
+    for raw_item in raw_items:
+        if not isinstance(raw_item, dict):
+            issue_counts["DROPPED_NOT_OBJECT"] += 1
+            continue
+        try:
+            items.append(_WireItem.model_validate(raw_item))
+        except ValidationError as error:
+            # 오류 메시지에는 문서 원문이 들어 있으므로 오류 종류(missing 등)만 남긴다.
+            issue_counts[f"DROPPED_{error.errors()[0]['type'].upper()}"] += 1
+    return items, issue_counts
+
+
+def _to_pixel_page(
+    document_type: DocumentType, raw_text: str, wire_items: list[_WireItem], page: PageImage
+) -> PageExtraction:
+    """박스를 픽셀 좌표로 바꾼다. 값 정리(정규화)는 분석 유스케이스가 한다."""
     items = [
         ExtractedItem(
-            **item.model_dump(exclude={"source_box"}),
+            **wire_item.model_dump(exclude={"source_box"}),
             source_box=(
-                item.source_box.to_pixel_box(page.width_px, page.height_px)
-                if item.source_box is not None
+                wire_item.source_box.to_pixel_box(page.width_px, page.height_px)
+                if wire_item.source_box is not None
                 else None
             ),
         )
-        for item in wire_page.items
+        for wire_item in wire_items
     ]
-    return PageExtraction(
-        document_type=wire_page.document_type, raw_text=wire_page.raw_text, items=items
-    )
+    return PageExtraction(document_type=document_type, raw_text=raw_text, items=items)
 
 
 def create_page_extractor(
