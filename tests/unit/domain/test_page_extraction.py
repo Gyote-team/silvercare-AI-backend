@@ -1,6 +1,7 @@
 """페이지 추출 결과 형식 단위 테스트. 값은 모두 합성 데이터다."""
 
 from datetime import date
+from time import perf_counter
 from typing import Any
 
 import pytest
@@ -452,6 +453,21 @@ def test_reference_range_at_number_boundary_is_kept(reference_range: str, raw_te
         ("2.0-16.0", "ㅡ 2.0-16.0"),
         ("2.0-16.0", "\N{SOFT HYPHEN}2.0-16.0"),
         ("2.0-16.0", "-\N{ZERO WIDTH SPACE}2.0-16.0"),
+        # 보이지 않는 글자
+        ("512-16", "5\N{ZERO WIDTH SPACE}12-16"),
+        ("512-16", "5\N{WORD JOINER}12-16"),
+        ("512-16", "5\N{ZERO WIDTH NO-BREAK SPACE}12-16"),
+        ("312-16", "3\N{INVISIBLE SEPARATOR}12-16"),
+        ("312-16", "3\N{INVISIBLE TIMES}12-16"),
+        ("12-16", "5\N{ZERO WIDTH SPACE}12-16"),
+        ("12-16", "12-16\N{ZERO WIDTH SPACE}5"),
+        ("12-16", "12-16,\N{ZERO WIDTH SPACE}5"),
+        ("12-16", "12-16, \N{ZERO WIDTH SPACE}5"),
+        ("200-300", "1\N{ZERO WIDTH SPACE} , 200-300"),
+        ("130", "130 이\N{ZERO WIDTH SPACE}내"),
+        ("130", "less\N{ZERO WIDTH SPACE} than 130"),
+        ("12.0\N{ZERO WIDTH SPACE}-16.0", "혈색소 13.5 12.0-16.0"),
+        ("12.0\N{ZERO WIDTH SPACE}-16.0", "혈색소 13.5 12.0\N{ZERO WIDTH SPACE}-16.0"),
         ("<2", "<-2"),
         # 다른 수의 일부
         ("200-3,000", "1,200-3,000"),
@@ -507,7 +523,6 @@ def test_reference_range_without_digit_becomes_none(reference_range: str) -> Non
         ("12.0~16.0", "혈색소 13.5 １２．０～１６．０"),
         ("１２．０ ～ １６．０", "혈색소 13.5 12.0 ~ 16.0"),
         ("12.0 - 16.0", "혈색소 13.5 １２.０　－　１６.０"),
-        ("12.0\N{ZERO WIDTH SPACE}-16.0", "혈색소 13.5 12.0-16.0"),
     ],
 )
 def test_full_width_reference_range_matches(reference_range: str, raw_text: str) -> None:
@@ -610,6 +625,13 @@ def test_reference_range_found_in_source_text_only() -> None:
         ("12", "Hb 13.5 12 ~ 16", "12 ~ 16"),
         ("0.1", "CRP &lt;0.1", None),
         ("0.1", "CRP ≲0.1", None),
+        # 보이지 않는 글자
+        ("0.1", "CRP 이전 0.1 이번 <0.\N{ZERO WIDTH SPACE}5", "<0.5"),
+        ("13.5", "Hb 1\N{ZERO WIDTH SPACE}3.5", None),
+        ("5", "합성 5e\N{ZERO WIDTH SPACE}3", None),
+        ("0.1", "CRP 0.1 미\N{ZERO WIDTH SPACE}만", None),
+        ("0.1", "CRP 0.1 이\N{ZERO WIDTH SPACE}내", None),
+        ("0.1", "CRP less \N{ZERO WIDTH SPACE} than 0.1", None),
         # 띄어 쓰거나 줄이 바뀐 한글 부등호
         ("0.1", "CRP 0.1 미 만", None),
         ("0.1", "CRP 0.1 미\n만", None),
@@ -639,6 +661,8 @@ def test_reference_range_found_in_source_text_only() -> None:
         # 값에 붙은 낱말
         ("0.1", "CRP 0.1 이내", None),
         ("0.1", "CRP 0.1 mg/dL 이 내", None),
+        ("85", "eGFR 85 mL/min/1.73m2 이내", None),
+        ("5", "WBC 5 x10^3/uL 이내", None),
         ("0.1", "CRP Less Than 0.1", None),
         ("0.1", "CRP greater than 0.1", None),
         ("0.1", "CRP more than 0.1", None),
@@ -736,6 +760,26 @@ def test_lab_value_checks_both_model_values(
 
     assert item.normalized_value == expected
     assert issues == ([] if expected else ["LAB_VALUE_NOT_NUMERIC"])
+
+
+@pytest.mark.parametrize("unit", ["5a", "5%", "12-16 "])
+def test_long_source_text_is_handled_quickly(unit: str) -> None:
+    """같은 글자가 반복되는 긴 원문에서 길이의 제곱으로 느려지지 않는다.
+
+    제곱 시간이던 때는 "5a" 20,000자에 2초 가까이 걸렸다. 상한은 느린 환경을 고려해 넉넉히 둔다.
+    """
+    long_text = "합성 5 " + unit * (20_000 // len(unit))
+    started_at = perf_counter()
+
+    normalize(
+        raw_text=long_text,
+        raw_value="5",
+        normalized_value="5",
+        source_text=long_text,
+        reference_range="12-16",
+    )
+
+    assert perf_counter() - started_at < 1.0
 
 
 def test_removed_reference_range_does_not_join_neighbors() -> None:

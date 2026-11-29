@@ -22,6 +22,8 @@ _TILDES = re.compile(r"[~∼〜～]")
 # 지수 글자(10³). NFKC가 103으로 바꿔 다른 수가 되므로 앞에 ^를 붙인다.
 _SUPERSCRIPT = re.compile(r"[⁰¹²³⁴⁵⁶⁷⁸⁹]+")
 _SOFT_HYPHEN = "\N{SOFT HYPHEN}"
+# 보이지 않는 글자(Cf)를 바꿔 놓을 글자. 지우면 떨어진 수가 붙어 다른 수가 된다.
+_HIDDEN = "\N{REPLACEMENT CHARACTER}"
 _INEQUALITY_WORDS = ("미만", "이하", "이상", "초과")
 # 검사값 원문의 부등호·범위 표현. _has_inequality_mark가 공백을 지운 글에서 찾는다.
 _INEQUALITY = re.compile("[<>≤≥≦≧⩽⩾]|" + "|".join(_INEQUALITY_WORDS))
@@ -39,6 +41,9 @@ _INEQUALITY_IN_VALUE = re.compile(
     rf"{_WITHIN}|(?:less|greater|more) than|{_ENGLISH_INEQUALITY}[-.]?\d", re.IGNORECASE
 )
 _ENDS_WITH_ENGLISH_INEQUALITY = re.compile(rf"{_ENGLISH_INEQUALITY}\Z", re.IGNORECASE)
+# 값 바로 뒤의 "이내". 사이의 단위는 숫자가 들어 있어도("mL/min/1.73m2") 건너뛴다.
+# _CONTEXT_LENGTH로 자른 글에만 쓴다. 긴 글에 쓰면 값이 나올 때마다 끝까지 읽어 느려진다.
+_WITHIN_AFTER_VALUE = re.compile(rf"(?!\d|\.\d) ?(?:[A-Za-zμ%][A-Za-z0-9μ%/^.]*)? ?{_WITHIN}")
 # 원문에서 찾은 글자의 앞뒤에 있어도 되는 글자. 목록에 없는 기호가 있으면 부호나 다른 수의
 # 일부인지 알 수 없어 찾지 못한 것으로 본다.
 _TEXT_CHAR = re.compile(r"[A-Za-z0-9가-힣μΩ%°]")
@@ -249,12 +254,11 @@ def _is_bound_by_word(digits: str, source_text: str) -> bool:
     떨어진 것까지 보면 "식후 2시간 이내 혈당 110"의 110까지 비운다. 조건의 수가 값과 같은
     "식후 2 이내 혈당 2"는 구분할 수 없어 비운다.
     """
-    number = re.escape(digits)
-    pattern = (
-        rf"(?<![\d.,]){number}(?!\d|\.\d) ?(?:[A-Za-zμ%][A-Za-z0-9μ%/^.]*)? ?{_WITHIN}"
-        rf"|{_ENGLISH_INEQUALITY}{number}(?!\d|\.\d)"
+    return any(
+        (_WITHIN_AFTER_VALUE.match(after) and not re.search(r"[\d.,]\Z", before))
+        or (_ENDS_WITH_ENGLISH_INEQUALITY.search(before) and not re.match(r"\d|\.\d", after))
+        for _, before, after in _find_all(digits, _clean_words(source_text))
     )
-    return bool(re.search(pattern, _clean_words(source_text), re.IGNORECASE))
 
 
 def _parse_number(value: str | None) -> str | None:
@@ -278,20 +282,22 @@ def _range_in_source(reference_range: str, raw_text: str, source_text: str) -> b
 
 
 def _clean(text: str) -> str:
-    """전각을 반각으로, 공백과 물결을 하나로 맞추고 보이지 않는 글자를 지운다.
+    """전각을 반각으로, 공백과 물결을 하나로 맞추고 보이지 않는 글자를 _HIDDEN으로 바꾼다.
 
     하이픈·대시는 음수 부호일 수 있어 바꾸지 않는다. 소프트 하이픈도 같은 이유로 남긴다.
     """
     text = unicodedata.normalize("NFKC", _SUPERSCRIPT.sub(r"^\g<0>", text))
     text = "".join(
-        char for char in text if char == _SOFT_HYPHEN or unicodedata.category(char) != "Cf"
+        _HIDDEN if char != _SOFT_HYPHEN and unicodedata.category(char) == "Cf" else char
+        for char in text
     )
     return _WHITESPACE.sub(" ", _TILDES.sub("~", text)).strip()
 
 
 def _clean_words(text: str) -> str:
-    """부등호 낱말을 찾을 글. 낱말 사이에 낀 소프트 하이픈도 지운다."""
-    return _clean(text).replace(_SOFT_HYPHEN, "")
+    """부등호 낱말을 찾을 글. 낱말 사이에 낀 소프트 하이픈과 보이지 않는 글자를 지운다."""
+    text = _clean(text).replace(_SOFT_HYPHEN, "").replace(_HIDDEN, "")
+    return _WHITESPACE.sub(" ", text)
 
 
 def _has_digit(text: str) -> bool:
@@ -299,13 +305,25 @@ def _has_digit(text: str) -> bool:
 
 
 def _find_all(target: str, text: str) -> list[tuple[int, str, str]]:
-    """target이 있는 위치마다 (위치, 앞 글자들, 뒤 글자들)을 반환한다."""
-    found = []
+    """target이 있는 위치마다 (위치, 앞 글자들, 뒤 글자들)을 반환한다.
+
+    target 안이나 target에 이어진 글자에 보이지 않는 글자가 있으면 찾지 못한 것으로 본다.
+    """
+    found: list[tuple[int, str, str]] = []
+    if _HIDDEN in target:
+        return found
     for match in re.finditer(rf"(?={re.escape(target)})", text):
         start, end = match.start(), match.start() + len(target)
         before = text[max(0, start - _CONTEXT_LENGTH) : start]
-        found.append((start, before, text[end : end + _CONTEXT_LENGTH]))
+        after = text[end : end + _CONTEXT_LENGTH]
+        if _HIDDEN not in before.rpartition(" ")[2] + after.partition(" ")[0]:
+            found.append((start, before, after))
     return found
+
+
+def _continues_number(char: str) -> bool:
+    """쉼표·콜론 너머의 글자가 수에 이어지는지 본다. 보이지 않는 글자는 이어진다고 본다."""
+    return _has_digit(char) or char == _HIDDEN
 
 
 def _find_range(target: str, text: str) -> list[int]:
@@ -315,7 +333,7 @@ def _find_range(target: str, text: str) -> list[int]:
         for start, before, after in _find_all(target, text)
         if _is_open_before(before)
         # "less than 130"에서 "130"만, "130 이내"에서 "130"만 떼어 내지 않는다.
-        and not _ENDS_WITH_ENGLISH_INEQUALITY.search(before)
+        and not _ENDS_WITH_ENGLISH_INEQUALITY.search(_clean_words(before) + " ")
         and _is_open_after_range(after, target[-1].isdigit())
     ]
 
@@ -340,7 +358,7 @@ def _is_open_before(before: str) -> bool:
     previous = before.rstrip()
     if previous[-1] in ",:":
         # "1,200"의 200과 "1 : 40"의 40은 앞의 수에 이어진 것이다.
-        return not _has_digit(previous[:-1].rstrip()[-1:])
+        return not _continues_number(previous[:-1].rstrip()[-1:])
     return previous[-1] in "([|)]" + _FLAG_CHARS or bool(_TEXT_CHAR.match(previous[-1]))
 
 
@@ -349,7 +367,7 @@ def _is_open_after_range(after: str, ends_with_digit: bool) -> bool:
     if not rest:
         return True
     # "130 미만"에서 "130"만 떼어 내거나 "<3 000"에서 "<3"만 떼어 내지 않는다.
-    if _WHITESPACE.sub("", rest).startswith((*_INEQUALITY_WORDS, "이내")):
+    if _WHITESPACE.sub("", _clean_words(rest)).startswith((*_INEQUALITY_WORDS, "이내")):
         return False
     if after[0] != " ":
         return _is_closing(rest) or rest[0] in "%(["
@@ -379,7 +397,7 @@ def _is_open_after_value(after: str) -> bool:
 
 def _is_closing(rest: str) -> bool:
     if rest[0] == ",":
-        return not _has_digit(rest[1:].lstrip()[:1])
+        return not _continues_number(rest[1:].lstrip()[:1])
     return rest[0] in ")]|;"
 
 
