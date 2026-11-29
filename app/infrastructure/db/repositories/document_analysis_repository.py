@@ -11,13 +11,15 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.application.ports.document_analysis_repository import AnalysisTarget
+from app.domain.action_item.action_item import ApprovalStatus, create_candidate
 from app.domain.document.document_analysis import (
     AnalysisFailure,
     AnalysisStatus,
     DocumentStatus,
 )
 from app.domain.document.document_page import PageOcrStatus, RenderedPage
-from app.domain.document.page_extraction import PageExtraction
+from app.domain.document.page_extraction import ExtractedItem, PageExtraction
+from app.infrastructure.db.models.action_item import ActionItemModel
 from app.infrastructure.db.models.document import DocumentModel
 from app.infrastructure.db.models.document_analysis import DocumentAnalysisModel
 from app.infrastructure.db.models.document_page import DocumentPageModel
@@ -28,6 +30,9 @@ from app.infrastructure.db.repositories.document_page_repository import (
 )
 
 logger = logging.getLogger(__name__)
+
+# 재분석으로 취소한 후보의 action_items.cancel_reason.
+_REANALYZED = "REANALYZED"
 
 _NOT_DELETED = (
     DocumentModel.status != DocumentStatus.DELETED,
@@ -133,16 +138,17 @@ class SqlAlchemyDocumentAnalysisRepository:
         model_version: str | None,
         completed_at: datetime,
     ) -> bool:
-        """추출 항목 교체, 페이지 원문 기록, 분석과 문서 상태 변경을 한 트랜잭션으로 묶는다.
+        """추출 항목·할 일 후보 교체, 페이지 원문, 분석과 문서 상태를 한 트랜잭션으로 묶는다.
 
         이 실행이 분석을 맡고 있지 않으면(RUNNING이 아니거나 started_at이 다르면) False를 반환한다.
         그사이 더 새로운 분석이 생겼으면 이 분석의 항목과 SUCCEEDED만 기록하고, 문서가 함께 쓰는
-        페이지 원문과 문서 상태는 새 분석 것을 지키려고 바꾸지 않는다.
+        페이지 원문, 문서 상태, 할 일 후보는 새 분석 것을 지키려고 바꾸지 않는다.
         """
         with self._session_factory.begin() as session:
             if not _lock_own_run(session, target, started_at):
                 return False
-            if not _lock_document(session, target):
+            visit_id = _lock_document(session, target)
+            if visit_id is None:
                 return False
             latest = _is_latest(session, target)
             if latest and not _update_document(session, target, document_status, completed_at):
@@ -155,15 +161,19 @@ class SqlAlchemyDocumentAnalysisRepository:
                     )
                 ).all()
             )
+            items = [
+                (uuid4(), page_no, item)
+                for page_no, extraction in extractions_by_page_no.items()
+                for item in extraction.items
+            ]
             rows = [
                 {
                     **item.model_dump(mode="json"),
-                    "id": uuid4(),
+                    "id": item_id,
                     "analysis_id": target.analysis_id,
                     "page_id": page_ids[page_no],
                 }
-                for page_no, extraction in extractions_by_page_no.items()
-                for item in extraction.items
+                for item_id, page_no, item in items
             ]
             if rows:
                 session.execute(insert(ExtractedItemModel), rows)
@@ -184,6 +194,9 @@ class SqlAlchemyDocumentAnalysisRepository:
                 ]
                 if page_rows:
                     session.execute(update(DocumentPageModel), page_rows)
+                _replace_candidates(
+                    session, target, visit_id, {item_id: item for item_id, _, item in items}
+                )
             _update_analysis(
                 session,
                 target,
@@ -209,7 +222,7 @@ class SqlAlchemyDocumentAnalysisRepository:
         with self._session_factory.begin() as session:
             if not _lock_own_run(session, target, started_at):
                 return False
-            if not _lock_document(session, target):
+            if _lock_document(session, target) is None:
                 return False
             latest = _is_latest(session, target)
             if latest and not _update_document(
@@ -357,15 +370,14 @@ def _lock_own_run(session: Session, target: AnalysisTarget, started_at: datetime
     return True
 
 
-def _lock_document(session: Session, target: AnalysisTarget) -> bool:
+def _lock_document(session: Session, target: AnalysisTarget) -> UUID | None:
     # 분석 행 다음에 문서 행을 잠근다(mark_started와 같은 순서). 잠근 동안 최신 분석 판단이
-    # 바뀌지 않게 하려는 것이다. 삭제된 문서면 False다.
-    locked = session.execute(
-        select(DocumentModel.id)
+    # 바뀌지 않게 하려는 것이다. 문서의 visit_id를 반환하고, 삭제된 문서면 None이다.
+    return session.execute(
+        select(DocumentModel.visit_id)
         .where(DocumentModel.id == target.document_id, *_NOT_DELETED)
         .with_for_update()
     ).scalar_one_or_none()
-    return locked is not None
 
 
 def _is_latest(session: Session, target: AnalysisTarget) -> bool:
@@ -412,6 +424,49 @@ def _delete_items(session: Session, target: AnalysisTarget) -> None:
     # 유일 키가 없어 upsert를 쓸 수 없으므로, 다시 실행해도 쌓이지 않게 지우고 넣는다.
     session.execute(
         delete(ExtractedItemModel).where(ExtractedItemModel.analysis_id == target.analysis_id)
+    )
+
+
+def _replace_candidates(
+    session: Session,
+    target: AnalysisTarget,
+    visit_id: UUID,
+    items_by_id: Mapping[UUID, ExtractedItem],
+) -> None:
+    # 문서 행을 잠근 뒤에 부른다. Spring 승인도 문서, 후보 순서로 잠가 교착이 생기지 않는다.
+    # 사용자가 이미 처리한 후보(APPROVED·REJECTED·CANCELED)는 건드리지 않는다.
+    canceled = session.execute(
+        update(ActionItemModel)
+        .where(
+            ActionItemModel.document_id == target.document_id,
+            ActionItemModel.approval_status == ApprovalStatus.PENDING,
+        )
+        .values(approval_status=ApprovalStatus.CANCELED, cancel_reason=_REANALYZED)
+        .execution_options(synchronize_session=False)
+    )
+    rows = [
+        {
+            "id": uuid4(),
+            "visit_id": visit_id,
+            "document_id": target.document_id,
+            "type": candidate.type,
+            "title": candidate.title,
+            "description": candidate.description,
+            "approval_status": ApprovalStatus.PENDING,
+            "source_item_id": item_id,
+            "confidence": candidate.confidence,
+        }
+        for item_id, item in items_by_id.items()
+        if (candidate := create_candidate(item)) is not None
+    ]
+    if rows:
+        session.execute(insert(ActionItemModel), rows)
+    logger.info(
+        "할 일 후보 저장: document_id=%s, analysis_id=%s, canceled=%d, created=%d",
+        target.document_id,
+        target.analysis_id,
+        canceled.rowcount,
+        len(rows),
     )
 
 

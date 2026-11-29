@@ -99,6 +99,36 @@ def insert_analysis(db_session: Session, document_id: UUID) -> UUID:
 
 
 @pytest.fixture
+def action_items(db_session: Session) -> None:
+    """action_items에 V202611271000의 칼럼이 없으면 테스트 트랜잭션 안에서만 더한다.
+
+    테스트가 끝나면 롤백되어 DB는 바뀌지 않는다. 테이블을 잠그므로 다른 연결로 행을 지우는
+    committed_target과 함께 쓰지 않는다.
+    """
+    columns = set(
+        db_session.execute(
+            text(
+                "SELECT column_name FROM information_schema.columns"
+                " WHERE table_schema = current_schema() AND table_name = 'action_items'"
+            )
+        ).scalars()
+    )
+    if {"source_item_id", "confidence"} <= columns:
+        return
+    # 다른 프로그램이 테이블을 쓰고 있으면 멈춰 기다리지 않고 실패한다.
+    db_session.execute(text("SET LOCAL lock_timeout = '3s'"))
+    db_session.execute(
+        text(
+            "ALTER TABLE action_items"
+            " ADD COLUMN source_item_id UUID REFERENCES extracted_items(id) ON DELETE SET NULL,"
+            " ADD COLUMN confidence NUMERIC(5, 4),"
+            " ADD CONSTRAINT action_items_confidence_check"
+            " CHECK (confidence IS NULL OR confidence BETWEEN 0 AND 1)"
+        )
+    )
+
+
+@pytest.fixture
 def explained_item_id(db_session: Session, document_id: UUID, analysis_id: UUID) -> UUID:
     """설명 항목(explanation_items)이 FK로 참조하는 추출 항목을 하나 만든다.
 
