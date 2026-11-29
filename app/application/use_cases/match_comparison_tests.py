@@ -85,54 +85,71 @@ class MatchComparisonTestsUseCase:
             return MatchOutcome(rejection=MatchRejection.NOT_FOUND)
 
         execution = self._start_execution(target)
-        current_scope = self._repository.find_lab_candidates(
-            target.patient_id, request.current_document_ids
-        )
-        previous_scope = self._repository.find_lab_candidates(
-            target.patient_id, request.previous_document_ids
-        )
-        # 허용 범위 밖 문서가 섞여 있으면 결과를 만들지 않고 끊는다.
-        foreign = current_scope.foreign_document_ids | previous_scope.foreign_document_ids
-        if foreign:
+        try:
+            current_scope = self._repository.find_lab_candidates(
+                target.patient_id, request.current_document_ids
+            )
+            previous_scope = self._repository.find_lab_candidates(
+                target.patient_id, request.previous_document_ids
+            )
+            # 허용 범위 밖 문서가 섞여 있으면 결과를 만들지 않고 끊는다.
+            foreign = current_scope.foreign_document_ids | previous_scope.foreign_document_ids
+            if foreign:
+                self._repository.mark_failed(
+                    comparison_id,
+                    error_code=AnalysisErrorCode.ACCESS_DENIED.value,
+                    failed_step=FailedStep.ACCESS_VALIDATION.value,
+                    retryable=False,
+                    now=datetime.now(UTC),
+                )
+                self._fail_execution(
+                    execution,
+                    error_code=AnalysisErrorCode.ACCESS_DENIED,
+                    failed_step=FailedStep.ACCESS_VALIDATION,
+                    retryable=False,
+                )
+                logger.warning(
+                    "비교 범위 위반: comparison_id=%s foreign_document_count=%d",
+                    comparison_id,
+                    len(foreign),
+                )
+                return MatchOutcome(rejection=MatchRejection.SCOPE_VIOLATION)
+
+            # 사용자가 검사를 하나 골랐으면 그 검사만 비교한다. 고르지 않은 검사의 단위
+            # 불일치까지 결과의 완성도와 제외 개수에 섞이지 않게 한다.
+            previous_candidates = _select_test(list(previous_scope.candidates), target.test_item)
+            current_candidates = _select_test(list(current_scope.candidates), target.test_item)
+            matches = match_tests(previous_candidates, current_candidates)
+            records = tuple(_to_record(match) for match in matches)
+            now = datetime.now(UTC)
+            citations = self._repository.replace_items(comparison_id, records, now=now)
+
+            excluded_reasons = _excluded_reasons(records, citations)
+            comparable = _comparable_count(records, citations)
+            result_status = _result_status(records, comparable, excluded_reasons)
+            self._repository.mark_result(
+                comparison_id,
+                result_status=result_status,
+                excluded_item_count=len(records) - comparable,
+                excluded_reasons=excluded_reasons,
+                now=now,
+            )
+        except Exception:
             self._repository.mark_failed(
                 comparison_id,
-                error_code=AnalysisErrorCode.ACCESS_DENIED.value,
-                failed_step=FailedStep.ACCESS_VALIDATION.value,
-                retryable=False,
+                error_code=AnalysisErrorCode.AI_GENERATION_FAILED.value,
+                failed_step=FailedStep.EXTRACTION.value,
+                retryable=True,
                 now=datetime.now(UTC),
             )
             self._fail_execution(
                 execution,
-                error_code=AnalysisErrorCode.ACCESS_DENIED,
-                failed_step=FailedStep.ACCESS_VALIDATION,
-                retryable=False,
+                error_code=AnalysisErrorCode.AI_GENERATION_FAILED,
+                failed_step=FailedStep.EXTRACTION,
+                retryable=True,
             )
-            logger.warning(
-                "비교 범위 위반: comparison_id=%s foreign_document_count=%d",
-                comparison_id,
-                len(foreign),
-            )
-            return MatchOutcome(rejection=MatchRejection.SCOPE_VIOLATION)
-
-        # 사용자가 검사를 하나 골랐으면 그 검사만 비교한다. 고르지 않은 검사의 단위
-        # 불일치까지 결과의 완성도와 제외 개수에 섞이지 않게 한다.
-        previous_candidates = _select_test(list(previous_scope.candidates), target.test_item)
-        current_candidates = _select_test(list(current_scope.candidates), target.test_item)
-        matches = match_tests(previous_candidates, current_candidates)
-        records = tuple(_to_record(match) for match in matches)
-        now = datetime.now(UTC)
-        citations = self._repository.replace_items(comparison_id, records, now=now)
-
-        excluded_reasons = _excluded_reasons(records, citations)
-        comparable = _comparable_count(records, citations)
-        result_status = _result_status(records, comparable, excluded_reasons)
-        self._repository.mark_result(
-            comparison_id,
-            result_status=result_status,
-            excluded_item_count=len(records) - comparable,
-            excluded_reasons=excluded_reasons,
-            now=now,
-        )
+            logger.exception("비교 처리 실패: comparison_id=%s", comparison_id)
+            raise
         self._succeed_execution(execution, result_status)
         logger.info(
             "비교 매칭 완료: comparison_id=%s items=%d comparable=%d result_status=%s",

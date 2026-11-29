@@ -59,6 +59,7 @@ class FakeRepository:
         foreign: frozenset[UUID] = frozenset(),
         excluded: frozenset[UUID] = frozenset(),
         drop_citation_side: str | None = None,
+        fail_candidate_lookup: bool = False,
     ) -> None:
         self._previous = previous
         self._current = current
@@ -74,6 +75,7 @@ class FakeRepository:
         self._foreign = foreign
         self._excluded = excluded
         self._drop_citation_side = drop_citation_side
+        self._fail_candidate_lookup = fail_candidate_lookup
         self.items: tuple[ComparisonItemRecord, ...] = ()
         self.citations: tuple[StoredCitation, ...] = ()
         self.result: tuple[ResultStatus, int, tuple[str, ...]] | None = None
@@ -83,6 +85,8 @@ class FakeRepository:
         return self._target if comparison_id == self._target.comparison_id else None
 
     def find_lab_candidates(self, patient_id: UUID, document_ids: list[UUID]) -> CandidateScope:
+        if self._fail_candidate_lookup:
+            raise RuntimeError("synthetic candidate lookup failure")
         side = self._current if CURRENT_DOC in document_ids else self._previous
         return CandidateScope(
             candidates=tuple(side),
@@ -510,6 +514,23 @@ def test_scope_violation_also_ends_the_execution_as_failed() -> None:
     MatchComparisonTestsUseCase(repository, operations).run(COMPARISON_ID, request())
 
     assert operations.failed == [("ACCESS_DENIED", "ACCESS_VALIDATION", False)]
+    assert operations.succeeded == []
+
+
+def test_unexpected_comparison_failure_ends_execution_as_retryable_failed() -> None:
+    """최초 처리 중 예외가 나도 비교와 공통 실행 이력을 모두 FAILED로 끝낸다."""
+    repository = FakeRepository(
+        previous=[candidate("HbA1c", "6.2", "%", PREVIOUS_DOC)],
+        current=[candidate("HbA1c", "6.5", "%", CURRENT_DOC)],
+        fail_candidate_lookup=True,
+    )
+    operations = SpyOperationRepository()
+
+    with pytest.raises(RuntimeError, match="synthetic candidate lookup failure"):
+        MatchComparisonTestsUseCase(repository, operations).run(COMPARISON_ID, request())
+
+    assert repository.failure == ("AI_GENERATION_FAILED", "EXTRACTION", True)
+    assert operations.failed == [("AI_GENERATION_FAILED", "EXTRACTION", True)]
     assert operations.succeeded == []
 
 
