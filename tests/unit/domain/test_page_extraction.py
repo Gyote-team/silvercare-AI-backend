@@ -443,6 +443,92 @@ def test_reference_range_not_in_source_becomes_none(reference_range: str) -> Non
     assert issues == ["REFERENCE_RANGE_NOT_IN_SOURCE"]
 
 
+@pytest.mark.parametrize("in_source_text", [False, True])
+@pytest.mark.parametrize(
+    ("reference_range", "text", "matches"),
+    [
+        ("2.0-16.0", "-2.0-16.0", False),
+        ("-2.0-16.0", "-2.0-16.0", True),
+        ("2.0-16.0", "12.0-16.0", False),
+        ("12-16", "12.0 ~ 16.0", True),
+        ("<200", "180 <200", True),
+        ("≥60", "60 이상", True),
+        ("-5--2", "-5.0 ~ -2.0", True),
+        ("-2.0-2.0", "BE 0.5 -2.0-2.0", True),
+        ("0.5-2.0", "BE 0.5 -2.0-2.0", False),
+        ("200-3,000", "1,200-3,000", False),
+        ("11-03", "2026-11-03", False),
+        ("<0.5", "0~<0.5", False),
+        ("<40", "1:40 미만", False),
+        ("2.0-16.0", "―2.0-16.0", False),
+        ("2.0-16.0", "-​2.0-16.0", False),
+        ("2.0-16.0", "­2.0-16.0", False),
+        ("5-16", "12·5-16", False),
+        ("2-16", "2½-16", False),
+        ("<0.5", "=<0.5", False),
+        ("≤0.5", "⩽0.5", True),
+        ("12-16 17", "12-16 17", False),
+        ("남 13-17 여 12-16", "남 13-17\n여 12-16", True),
+        ("남 13-17 여 12-16", "남 13-17", False),
+        ("60 이상 ~ 90 미만", "60 이상 90 미만", True),
+        ("≥60 mL/min/1.73m2", "60 mL/min/1.73m2 이상", True),
+        ("4.0-10.0 x10^3/uL", "4-10", True),
+        ("음성", "뇨단백 음성", True),
+        ("음성", "비음성", False),
+        ("(-)", "(-)", False),
+    ],
+)
+def test_reference_range_is_compared_by_number(
+    reference_range: str, text: str, matches: bool, in_source_text: bool
+) -> None:
+    """참고범위는 부호를 포함한 숫자와 연산자로 비교한다. 글자 일부가 맞는 것은 일치가 아니다."""
+    item, _ = normalize(
+        raw_text="합성" if in_source_text else text,
+        source_text=text if in_source_text else "합성",
+        reference_range=reference_range,
+    )
+
+    assert item.reference_range == (reference_range if matches else None)
+
+
+@pytest.mark.parametrize(
+    ("value", "source_text", "reference_range", "expected"),
+    [
+        ("0.1", "CRP <0.1 mg/dL 참고범위 <0.1", "<0.1", None),
+        ("0.1", "CRP <0.1 mg/dL 참고범위 <0.5", "<0.5", None),
+        ("85", "eGFR 85 ≥60", "≥60", "85"),
+        ("110", "LDL 110 <130", "<130", "110"),
+        ("85", "eGFR 85 60 이상", "≥60", "85"),
+        ("0.10", "CRP 0.10 <0.1", "<0.1", None),
+        ("110", "LDL 110 <130 <130", "<130", None),
+        ("0.3", "CRP 0.3 <0.15", "<0.1", None),
+        ("0.1", "CRP ⩾0.1 참고 ⩾0.5", "≥0.5", None),
+    ],
+)
+def test_reference_inequality_is_removed_once(
+    value: str, source_text: str, reference_range: str, expected: str | None
+) -> None:
+    """참고범위는 한 번만 지우고, 값이 참고범위 부등호의 수와 같으면 숫자로 두지 않는다."""
+    item, issues = normalize(
+        raw_text=f"{source_text} {reference_range}",
+        raw_value=value,
+        normalized_value=value,
+        source_text=source_text,
+        reference_range=reference_range,
+    )
+
+    assert item.normalized_value == expected
+    assert issues == ([] if expected else ["LAB_VALUE_NOT_NUMERIC"])
+
+
+def test_inequality_in_normalized_value_is_not_numeric() -> None:
+    """모델이 정리한 값에 부등호가 있으면 raw_value가 숫자여도 그 수를 쓰지 않는다."""
+    item, issues = normalize(normalized_value="<0.1", raw_value="0.1")
+
+    assert item.normalized_value is None
+    assert issues == ["LAB_VALUE_NOT_NUMERIC"]
+
+
 def test_missing_reference_range_is_not_counted() -> None:
     """참고범위가 처음부터 없으면 NULL 그대로이고 이유 코드도 없다."""
     item, issues = normalize(reference_range=None)

@@ -4,8 +4,9 @@ import calendar
 import re
 import unicodedata
 from datetime import date, timedelta
+from decimal import Decimal
 from enum import StrEnum
-from typing import Self
+from typing import NamedTuple, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -17,12 +18,43 @@ RAW_VALUE_MAX_LENGTH = 500
 _PLAIN_NUMBER = re.compile(r"-?\d+(?:\.\d+)?", re.ASCII)
 # 천 단위 쉼표가 들어간 수. "1,5"처럼 소수점으로 쓴 쉼표는 여기에 맞지 않아 실패로 센다.
 _THOUSANDS_NUMBER = re.compile(r"-?\d{1,3}(?:,\d{3})+(?:\.\d+)?", re.ASCII)
-# 참고범위 구분자: 물결과 하이픈·대시류. 원문 대조 전에 모두 ~로 바꾼다.
-_RANGE_SEPARATORS = re.compile(r"[~～∼〜\-‐‑–—−－]")
 _WHITESPACE = re.compile(r"\s+")
-_NUMBER_CHAR = re.compile(r"[\d.]", re.ASCII)
 # 검사값 원문의 부등호·범위 표현. NFKC로 전각(＜ ＞)을 반각으로 바꾼 뒤 찾는다.
-_INEQUALITY = re.compile(r"[<>≤≥]|미만|이하|이상|초과")
+_INEQUALITY = re.compile(r"[<>≤≥≦≧⩽⩾]|미만|이하|이상|초과")
+# 참고범위를 읽는 토큰. _nfkc를 거친 글에 쓴다. 공백(줄바꿈 제외)은 어느 것에도 맞지 않아 건너뛴다.
+# - word: 단위나 이름(mg/dL, HbA1c, mL/min/1.73m2, 10^3/uL). 안에 든 숫자는 범위의 수가 아니다.
+# - number: 숫자와 . , : 가운뎃점·따옴표·분수선이 이어진 덩어리. 통째로 읽어 다른 수의 일부만
+#   맞는 일이 없게 한다("12·5-16"의 5, "2½"의 2).
+# - dash: 하이픈·대시류와, 부호로 잘못 옮길 수 있는 비슷한 글자(소프트 하이픈, 괘선, ー, ㅡ).
+# - other: 줄바꿈, 한글, 괄호 등. 앞뒤 토큰을 잇지 않게 끊는다.
+_RANGE_TOKEN = re.compile(
+    r"(?P<word>(?:\d+\^|[A-Za-zμ%/×*^_])[A-Za-z0-9μ%/×*^_.]*)"
+    r"|(?P<number>[.,]?\d+(?:[.,:·∙⋅・'’⁄]\d+)*)"
+    r"|(?P<tilde>[~∼〜])"
+    r"|(?P<dash>[\-­‐-―−─━ーᅳㅡ])"
+    r"|(?P<prefix><=|>=|=<|=>|[<>≤≥≦≧⩽⩾])"
+    r"|(?P<suffix>미만|이하|이상|초과)"
+    r"|(?P<other>\n|\S)",
+    re.ASCII,
+)
+_OPERATORS = {
+    "<": "<",
+    "미만": "<",
+    ">": ">",
+    "초과": ">",
+    "≤": "≤",
+    "≦": "≤",
+    "⩽": "≤",
+    "<=": "≤",
+    "=<": "≤",
+    "이하": "≤",
+    "≥": "≥",
+    "≧": "≥",
+    "⩾": "≥",
+    ">=": "≥",
+    "=>": "≥",
+    "이상": "≥",
+}
 
 # 주민등록번호·외국인등록번호: 앞 6자리, 구분자(없을 수도 있음), 뒤 7자리.
 # 구분자는 공백과 하이픈·대시류(- ‐ ‑ – — − －)를 합쳐 3글자까지다.
@@ -183,20 +215,33 @@ def _normalize_lab_value(item: ExtractedItem, raw_text: str) -> tuple[ExtractedI
 
 
 def _has_inequality(item: ExtractedItem) -> bool:
-    """raw_value나 근거 원문(source_text)에 부등호·미만·이상 같은 표현이 있는지 본다.
+    """모델이 준 값이나 근거 원문(source_text)에 값의 부등호·미만·이상 같은 표현이 있는지 본다.
 
     페이지 원문 전체는 다른 항목의 표현까지 걸리므로 보지 않는다. 근거 원문에서는 그 항목의
-    참고범위 글자를 먼저 지운다. "eGFR 85 mL/min ≥60"의 "≥60"은 값이 아니라 참고범위다.
+    참고범위를 범위마다 한 번만 지운다. "eGFR 85 mL/min ≥60"의 "≥60"은 값이 아니라 참고범위다.
+    값의 수가 참고범위 부등호의 수와 같으면("CRP <0.1"에 값 0.1, 참고범위 <0.1) 부등호가 값의
+    것인지 구분할 수 없어 부등호가 있는 것으로 본다.
     참고범위를 원문과 다르게 적었으면 지워지지 않아 숫자로 두지 않는다(안전한 쪽).
     """
-    if item.raw_value is not None and _INEQUALITY.search(
-        unicodedata.normalize("NFKC", item.raw_value)
-    ):
+    values = [value for value in (item.normalized_value, item.raw_value) if value is not None]
+    if any(_INEQUALITY.search(_nfkc(value)) for value in values):
         return True
-    source = _canonical_range(item.source_text)
-    if item.reference_range is not None and (reference := _canonical_range(item.reference_range)):
-        source = source.replace(reference, " ")
-    return bool(_INEQUALITY.search(source))
+    reference = _parse_ranges(item.reference_range or "")
+    numbers = {Decimal(parsed) for value in values if (parsed := _parse_number(value)) is not None}
+    if any(r.operator != "~" and r.numbers[0] in numbers for r in reference.ranges):
+        return True
+    source = _parse_ranges(item.source_text)
+    text = source.text
+    if reference.complete:
+        found = list(source.ranges)
+        for wanted in reference.ranges:
+            match = next((r for r in found if r.key == wanted.key), None)
+            if match is not None:
+                found.remove(match)
+                # 다른 범위의 위치가 밀리지 않게 같은 길이의 공백으로 지운다.
+                blank = " " * (match.end - match.start)
+                text = text[: match.start] + blank + text[match.end :]
+    return bool(_INEQUALITY.search(text))
 
 
 def _parse_number(value: str | None) -> str | None:
@@ -209,38 +254,152 @@ def _parse_number(value: str | None) -> str | None:
 
 
 def _range_in_source(reference_range: str, raw_text: str, source_text: str) -> bool:
-    """구분자와 공백을 통일한 뒤 참고범위가 페이지 원문이나 근거 원문 안에 있는지 본다.
+    """참고범위에 적힌 범위가 모두 페이지 원문이나 근거 원문에 있는지 숫자로 비교한다.
 
-    "12.0-16.0"과 "12.0 ~ 16.0"을 같은 범위로 본다. 음수의 - 도 ~로 바뀌지만 양쪽에 같은
-    규칙을 쓰므로 대조 결과는 같다. 다른 수의 일부로만 맞으면 불일치다. "2.0-16.0"은
-    "12.0-16.0" 안에 있어도 앞이 숫자라 맞지 않는다.
+    "12-16"과 "12.0 ~ 16.0", "≥60"과 "60 이상"은 같은 범위다. 범위로 읽히지 않은 수가 남으면
+    원문에서 확인하지 못한 수가 있는 것이라 불일치다.
     """
-    target = _canonical_range(reference_range)
-    if not target:
+    reference = _parse_ranges(reference_range)
+    if not reference.complete:
         return False
-    # 앞뒤가 숫자이거나, 숫자에 붙은 소수점("12.0"의 ".0")이면 같은 수의 일부다.
-    # 문장 끝 마침표("12.0-16.0.")는 뒤에 숫자가 없어 경계로 본다. 범위가 "<200"처럼 숫자가
-    # 아닌 글자로 시작하거나 끝나면 그쪽은 수가 이어질 수 없어 보지 않는다("180 <200").
-    before = r"(?<!\d)(?<!\d\.)" if _NUMBER_CHAR.match(target[0]) else ""
-    after = r"(?!\d)(?!\.\d)" if _NUMBER_CHAR.match(target[-1]) else ""
-    pattern = re.compile(before + re.escape(target) + after)
-    return any(pattern.search(_canonical_range(text)) for text in (raw_text, source_text))
+    sources = [_parse_ranges(raw_text), _parse_ranges(source_text)]
+    if not reference.ranges:
+        # 수와 부등호가 없는 정성검사 참고범위("음성")는 낱말 단위로 대조한다.
+        target = " ".join(reference.text.split())
+        if not any(char.isalpha() for char in target):
+            return False
+        pattern = re.compile(rf"(?<!\w){re.escape(target)}(?!\w)")
+        return any(pattern.search(" ".join(source.text.split())) for source in sources)
+    keys = {r.key for source in sources for r in source.ranges}
+    return all(r.key in keys for r in reference.ranges)
 
 
-def _canonical_range(text: str) -> str:
-    """전각 숫자·기호("１２．０～１６．０")를 반각으로, 구분자를 ~로 맞추고 공백을 지운다.
+def _nfkc(text: str) -> str:
+    """전각을 반각으로 바꾸고 폭 없는 글자를 지운다. 소프트 하이픈은 부호일 수 있어 남긴다."""
+    return "".join(
+        char
+        for char in unicodedata.normalize("NFKC", text)
+        if char == "­" or unicodedata.category(char) != "Cf"
+    )
 
-    숫자와 숫자 사이 공백만 한 칸으로 남긴다. 지우면 "13.5 12.0 ~ 16.0"이 "13.512.0~16.0"으로
-    붙어 숫자 경계를 볼 수 없다.
+
+class _Range(NamedTuple):
+    """글에서 읽은 범위 하나. operator가 ~면 numbers는 (하한, 상한), 아니면 수 하나다."""
+
+    operator: str
+    numbers: tuple[Decimal, ...]
+    start: int
+    end: int
+
+    @property
+    def key(self) -> tuple[str, tuple[Decimal, ...]]:
+        return self.operator, self.numbers
+
+
+class _ParsedRanges(NamedTuple):
+    """text는 NFKC를 거친 글이고 범위의 위치는 text 기준이다.
+
+    complete는 모든 수와 부등호가 범위로 읽혔는지를 뜻한다. 수도 부등호도 없으면 True다.
     """
-    text = _RANGE_SEPARATORS.sub("~", unicodedata.normalize("NFKC", text))
-    return _WHITESPACE.sub(_keep_gap_between_numbers, text)
+
+    text: str
+    ranges: list[_Range]
+    complete: bool
 
 
-def _keep_gap_between_numbers(gap: re.Match[str]) -> str:
-    before = gap.string[gap.start() - 1 : gap.start()]
-    after = gap.string[gap.end() : gap.end() + 1]
-    return " " if _NUMBER_CHAR.fullmatch(before) and _NUMBER_CHAR.fullmatch(after) else ""
+class _Token(NamedTuple):
+    kind: str  # word, number, separator, prefix, suffix, other
+    text: str
+    number: Decimal | None  # number인데 None이면 수로 읽지 못한 덩어리("12.0.5", "1:40")다.
+    start: int
+    end: int
+
+
+def _range_tokens(text: str) -> list[_Token]:
+    tokens: list[_Token] = []
+    sign_start: int | None = None
+    for match in _RANGE_TOKEN.finditer(text):
+        kind, value, start = str(match.lastgroup), match.group(), match.start()
+        number = None
+        if kind == "number":
+            if (parsed := _parse_number(value)) is not None:
+                number = Decimal(parsed)
+            if sign_start is not None:
+                start = sign_start
+                number = None if number is None else -number
+        elif sign_start is not None:
+            # 부호 뒤에 수가 없으면 부호가 아니다. 앞뒤를 잇지 않게 끊는다.
+            tokens.append(_Token("other", text[sign_start], None, sign_start, sign_start + 1))
+        sign_start = None
+        if kind == "tilde":
+            kind = "separator"
+        elif kind == "dash":
+            if _is_minus_sign(text, start):
+                sign_start = start
+                continue
+            kind = "separator"
+        tokens.append(_Token(kind, value, number, start, match.end()))
+    return tokens
+
+
+def _is_minus_sign(text: str, index: int) -> bool:
+    """하이픈이 맨 앞이나 숫자가 아닌 글자 뒤에 있으면 음수 부호, 숫자 뒤에 있으면 구분자다.
+
+    숫자 뒤라도 "0.5 -2.0"처럼 앞은 띄고 뒤의 수에 붙어 있으면 음수 부호로 본다.
+    """
+    line = text[text.rfind("\n", 0, index) + 1 : index]
+    before = line.rstrip()
+    if not before or before[-1] not in "0123456789":
+        return True
+    return before != line and text[index + 1 : index + 2] in tuple("0123456789")
+
+
+def _parse_ranges(text: str) -> _ParsedRanges:
+    """글에서 양쪽 범위(수 구분자 수)와 한쪽 범위(부등호 수, 수 [단위] 이상)를 모두 읽는다.
+
+    구분자가 더 이어지는 "2026-11-03"이나 부등호가 섞인 "0~<0.5"는 범위로 읽지 않는다.
+    """
+    text = _nfkc(text)
+    tokens = _range_tokens(text)
+
+    def kind(index: int) -> str:
+        return tokens[index].kind if 0 <= index < len(tokens) else ""
+
+    def skip_words(index: int) -> int:
+        while kind(index) == "word":
+            index += 1
+        return index
+
+    ranges: list[_Range] = []
+    used: set[int] = set()
+
+    def add(operator: str, numbers: list[int], first: int, last: int) -> None:
+        values = [n for i in numbers if (n := tokens[i].number) is not None]
+        if len(values) == len(numbers):
+            ranges.append(_Range(operator, tuple(values), tokens[first].start, tokens[last].end))
+            used.update(numbers, (first, last))
+
+    for i, token in enumerate(tokens):
+        if token.kind == "prefix" and kind(i + 1) == "number":
+            blocked_after = kind(skip_words(i + 2)) in ("separator", "suffix")
+            if kind(i - 1) not in ("prefix", "separator") and not blocked_after:
+                add(_OPERATORS[token.text], [i + 1], i, i + 1)
+        elif token.kind == "number" and kind(i - 1) != "prefix":
+            after = skip_words(i + 1)
+            follows_separator = kind(i - 1) == "separator"
+            if kind(after) == "separator" and kind(after + 1) == "number":
+                blocked_after = kind(skip_words(after + 2)) in ("separator", "suffix")
+                if not follows_separator and not blocked_after:
+                    add("~", [i, after + 1], i, after + 1)
+            elif kind(after) == "suffix":
+                # "60 이상 ~ 90 미만"의 ~는 두 한쪽 범위를 잇는 것이라 막지 않는다.
+                if not follows_separator or kind(i - 2) == "suffix":
+                    add(_OPERATORS[tokens[after].text], [i], i, after)
+    complete = all(
+        i in used or token.kind not in ("number", "prefix", "suffix")
+        for i, token in enumerate(tokens)
+    )
+    return _ParsedRanges(text, ranges, complete)
 
 
 def _normalize_medication(item: ExtractedItem) -> tuple[ExtractedItem, list[str]]:
