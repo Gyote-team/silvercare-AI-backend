@@ -5,6 +5,7 @@
 """
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from uuid import UUID
@@ -56,9 +57,16 @@ class OperationStatusUseCase:
 class RetryOperationUseCase:
     """실패한 실행에 새 실행 순번을 발급한다. 이전 이력은 남긴다."""
 
-    def __init__(self, repository: OperationRepository, max_retries: int) -> None:
+    def __init__(
+        self,
+        repository: OperationRepository,
+        max_retries: int,
+        on_enqueued: Callable[[], None] | None = None,
+    ) -> None:
         self._repository = repository
         self._max_retries = max_retries
+        # 새 실행을 남긴 직후 워커를 깨운다. 없으면 워커가 다음 주기에 집는다.
+        self._on_enqueued = on_enqueued
 
     def retry(self, request_id: str, request: RetryOperationRequest) -> RetryOutcome:
         """재시도 가능 여부를 검증한 뒤 새 실행을 만든다.
@@ -98,6 +106,12 @@ class RetryOperationUseCase:
             created.execution_no,
             reused,
         )
+        if not reused and self._on_enqueued is not None:
+            # 깨우기에 실패해도 재시도 발급 자체는 성공으로 남긴다.
+            try:
+                self._on_enqueued()
+            except Exception:
+                logger.exception("재시도 워커를 깨우지 못했다: request_id=%s", request_id)
         return RetryOutcome(response=_to_retry(created, reused=reused))
 
     def _rejection(self, execution: OperationExecution) -> RetryRejection | None:

@@ -1,5 +1,6 @@
 """FastAPI 앱을 만들고 상태 확인 API를 등록한다."""
 
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 
@@ -18,6 +19,7 @@ from app.application.use_cases.operation_status import (
     RetryOperationUseCase,
 )
 from app.core.config import get_settings
+from app.domain.operation.status import OperationType
 from app.infrastructure.db.repositories.chunk_evidence_retriever import (
     SqlAlchemyChunkEvidenceRetriever,
 )
@@ -28,7 +30,8 @@ from app.infrastructure.db.session import get_session_factory
 from app.infrastructure.providers.embedding.openai_text_embedder import create_text_embedder
 from app.infrastructure.providers.llm.openai_compatible_client import OpenAiCompatibleLlmClient
 from app.workers.document_analysis_task import resume_unfinished_analyses
-from app.workers.retry_worker import run_once as run_retry_once
+from app.workers.retry_worker import RetryHandler
+from app.workers.retry_worker import run_loop as run_retry_loop
 
 
 @asynccontextmanager
@@ -49,8 +52,14 @@ async def lifespan(app: FastAPI):
     # AI 작업 상태·재시도는 같은 저장소 하나를 공유한다.
     operation_repository = SqlAlchemyOperationRepository(get_session_factory())
     app.state.operation_status_use_case = OperationStatusUseCase(operation_repository)
+    # 재시도 워커를 깨울 신호다. 유스케이스가 새 실행을 남기면 바로 집히게 한다.
+    retry_wake = threading.Event()
+    retry_stop = threading.Event()
+    app.state.operation_retry_wake = retry_wake
     app.state.retry_operation_use_case = RetryOperationUseCase(
-        operation_repository, settings.operation_max_retries
+        operation_repository,
+        settings.operation_max_retries,
+        on_enqueued=retry_wake.set,
     )
     app.state.evidence_insufficiency_use_case = EvidenceInsufficiencyUseCase(operation_repository)
     # 문서 분석은 API 스레드풀과 나눠 전용 스레드에서 돌린다.
@@ -62,17 +71,27 @@ async def lifespan(app: FastAPI):
     if settings.document_analysis_resume_on_startup:
         # DB가 느리거나 죽어도 서버는 바로 뜨도록 조회도 실행기에서 한다.
         executor.submit(resume_unfinished_analyses, executor)
+    retry_handlers: dict[OperationType, RetryHandler] = {}
+    app.state.operation_retry_handlers = retry_handlers
     if settings.operation_retry_worker_enabled:
-        # 재시도 대기 중인 실행을 한 번 집어본다. 담당 handler가 없으면 다시 대기로 돌아간다.
+        # 워커를 계속 돌려 둔다. 재시도 API가 새 실행을 남기면 wake로 즉시 깨우고,
+        # 다른 프로세스가 남긴 실행은 주기마다 집는다. handler가 없는 종류는 대기로
+        # 돌아가므로, 파이프라인이 늦게 붙어도 그때 집힌다.
         executor.submit(
-            run_retry_once,
+            run_retry_loop,
             operation_repository,
-            {},
+            retry_handlers,
             batch_size=settings.operation_retry_batch_size,
+            poll_interval_seconds=settings.operation_retry_poll_interval_seconds,
+            wake=retry_wake,
+            stop=retry_stop,
         )
     try:
         yield
     finally:
+        # 워커 루프를 먼저 멈추고 깨워서, 대기 중이던 wait가 바로 풀리게 한다.
+        retry_stop.set()
+        retry_wake.set()
         # 대기 중인 분석은 취소돼 PENDING으로 남고 다음 시작 때 다시 실행된다.
         # 실행 중인 분석은 끝날 때까지 프로세스 종료를 붙잡는다.
         executor.shutdown(wait=False, cancel_futures=True)
