@@ -6,6 +6,9 @@
 
 같은 검사라고 단정하지 못한 항목을 자동으로 비교하면 사용자가 다른 검사의 변화를
 자기 수치로 읽게 된다. 그래서 확실하지 않으면 비교하지 않는다.
+
+현재 항목 하나는 짝 하나에만 쓴다. 한 번 측정한 수치에 서로 다른 이전 수치가 붙어
+변화량이 두 개 생기면, 둘 중 하나는 반드시 틀린 값이다.
 """
 
 from dataclasses import dataclass
@@ -86,15 +89,20 @@ def match_tests(
     matches: list[ComparisonMatch] = []
     matches.extend(_unnamed(previous, current))
 
+    # 정확히 같은 이름을 먼저 전부 예약한다. 유사도 매칭을 섞어 돌리면, 앞서
+    # 처리된 이름이 유사도로 집어간 현재 항목을 뒤의 정확 일치가 다시 집어
+    # 한 번 측정한 수치에 서로 다른 이전 수치가 붙을 수 있다.
     used_current: set[str] = set()
+    exact_names = [name for name in sorted(previous_groups) if name in current_groups]
+    for name in exact_names:
+        used_current.add(name)
+        matches.append(_pair(name, previous_groups[name], current_groups[name]))
+
+    # 남은 이름만 글자 유사도로 한 번 더 찾아본다. 이미 쓴 현재 항목은 제외된다.
     for name in sorted(previous_groups):
-        previous_items = previous_groups[name]
-        current_items = current_groups.get(name)
-        if current_items is not None:
-            used_current.add(name)
-            matches.append(_pair(name, previous_items, current_items))
+        if name in exact_names:
             continue
-        # 표준 이름이 같은 것이 없으면 글자 유사도로 한 번 더 찾아본다.
+        previous_items = previous_groups[name]
         candidate = _closest(name, current_groups, used_current)
         if candidate is None:
             matches.append(_single(name, previous_items, side="previous"))

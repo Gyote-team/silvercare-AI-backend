@@ -73,15 +73,20 @@ async def lifespan(app: FastAPI):
     app.state.evidence_insufficiency_use_case = EvidenceInsufficiencyUseCase(operation_repository)
     # 비교 매칭·단위 검증은 같은 저장소 하나를 공유한다.
     comparison_repository = SqlAlchemyComparisonRepository(get_session_factory())
-    match_comparison_tests_use_case = MatchComparisonTestsUseCase(comparison_repository)
+    # 최초 비교도 공통 작업 이력에 남겨, 상태 조회와 재시도가 같은 행을 보게 한다.
+    match_comparison_tests_use_case = MatchComparisonTestsUseCase(
+        comparison_repository, operation_repository
+    )
     app.state.match_comparison_tests_use_case = match_comparison_tests_use_case
     app.state.comparison_query_use_case = ComparisonQueryUseCase(comparison_repository)
     # 비교는 방문에서 문서 범위를 다시 구할 수 있어 AI 쪽에서 스스로 재시작한다.
-    retry_handlers = {
+    # 워커가 호출할 때마다 이 dict를 다시 읽으므로 나중에 종류를 더 채워도 된다.
+    retry_handlers: dict[OperationType, RetryHandler] = {
         OperationType.COMPARISON: ComparisonRetryHandler(
             comparison_repository, match_comparison_tests_use_case
         )
     }
+    app.state.operation_retry_handlers = retry_handlers
     # 문서 분석은 API 스레드풀과 나눠 전용 스레드에서 돌린다.
     executor = ThreadPoolExecutor(
         max_workers=settings.document_analysis_max_workers,
@@ -91,8 +96,6 @@ async def lifespan(app: FastAPI):
     if settings.document_analysis_resume_on_startup:
         # DB가 느리거나 죽어도 서버는 바로 뜨도록 조회도 실행기에서 한다.
         executor.submit(resume_unfinished_analyses, executor)
-    retry_handlers: dict[OperationType, RetryHandler] = {}
-    app.state.operation_retry_handlers = retry_handlers
     if settings.operation_retry_worker_enabled:
         # 워커를 계속 돌려 둔다. 재시도 API가 새 실행을 남기면 wake로 즉시 깨우고,
         # 다른 프로세스가 남긴 실행은 주기마다 집는다. handler가 없는 종류는 대기로

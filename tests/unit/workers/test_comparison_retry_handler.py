@@ -69,7 +69,9 @@ class FakeComparisonRepository:
 def target() -> ComparisonTarget:
     return ComparisonTarget(
         comparison_id=COMPARISON_ID,
+        request_id="cmp-retry-1",
         patient_id=uuid4(),
+        requested_by_user_id=uuid4(),
         current_visit_id=CURRENT_VISIT,
         previous_visit_id=PREVIOUS_VISIT,
         test_item=None,

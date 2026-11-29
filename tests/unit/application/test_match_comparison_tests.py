@@ -2,6 +2,7 @@
 
 from datetime import datetime
 from decimal import Decimal
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
@@ -24,6 +25,8 @@ from app.domain.operation.status import JobStatus, ResultStatus
 
 COMPARISON_ID = UUID("30303030-3030-3030-3030-303030303030")
 PATIENT_ID = UUID("22222222-2222-2222-2222-222222222222")
+REQUEST_ID = "cmp-request-1"
+REQUESTER_ID = uuid4()
 CURRENT_VISIT = UUID("51515151-5151-5151-5151-515151515151")
 PREVIOUS_VISIT = UUID("42424242-4242-4242-4242-424242424242")
 CURRENT_DOC = UUID("aaaaaaaa-0000-0000-0000-00000000000a")
@@ -61,7 +64,9 @@ class FakeRepository:
         self._current = current
         self._target = target or ComparisonTarget(
             comparison_id=COMPARISON_ID,
+            request_id=REQUEST_ID,
             patient_id=PATIENT_ID,
+            requested_by_user_id=REQUESTER_ID,
             current_visit_id=CURRENT_VISIT,
             previous_visit_id=PREVIOUS_VISIT,
             test_item=None,
@@ -344,3 +349,192 @@ def test_query_use_case_returns_none_for_unknown_comparison() -> None:
 
     assert ComparisonQueryUseCase(repository).citations(uuid4()) is None
     assert ComparisonQueryUseCase(repository).unit_validation(uuid4()) is None
+
+
+def test_selected_test_item_restricts_both_sides() -> None:
+    """검사를 하나 골랐으면 그 검사만 비교한다.
+
+    고르지 않은 검사의 단위 불일치가 결과의 완성도와 제외 개수에 섞이면, 사용자가
+    고른 검사는 멀쩡한데도 결과가 PARTIAL로 내려간다.
+    """
+    repository = FakeRepository(
+        previous=[
+            candidate("HbA1c", "6.2", "%", PREVIOUS_DOC),
+            candidate("Glucose", "100", "mg/dL", PREVIOUS_DOC),
+        ],
+        current=[
+            candidate("당화혈색소", "6.5", "%", CURRENT_DOC),
+            candidate("혈당", "5.5", "mmol/L", CURRENT_DOC),
+        ],
+        target=ComparisonTarget(
+            comparison_id=COMPARISON_ID,
+            request_id=REQUEST_ID,
+            patient_id=PATIENT_ID,
+            requested_by_user_id=REQUESTER_ID,
+            current_visit_id=CURRENT_VISIT,
+            previous_visit_id=PREVIOUS_VISIT,
+            test_item="HbA1c",
+        ),
+    )
+
+    outcome = MatchComparisonTestsUseCase(repository).run(COMPARISON_ID, request())
+
+    assert outcome.response is not None
+    assert [item.test_name for item in outcome.response.items] == ["HBA1C"]
+    assert outcome.response.result_status is ResultStatus.COMPLETE
+    assert outcome.response.excluded_item_count == 0
+    assert outcome.response.excluded_reasons == []
+
+
+def test_selected_test_item_matches_a_synonym_in_the_document() -> None:
+    """고른 이름과 문서의 표기가 달라도 같은 검사로 본다."""
+    repository = FakeRepository(
+        previous=[candidate("HbA1c", "6.2", "%", PREVIOUS_DOC)],
+        current=[candidate("당화혈색소", "6.5", "%", CURRENT_DOC)],
+        target=ComparisonTarget(
+            comparison_id=COMPARISON_ID,
+            request_id=REQUEST_ID,
+            patient_id=PATIENT_ID,
+            requested_by_user_id=REQUESTER_ID,
+            current_visit_id=CURRENT_VISIT,
+            previous_visit_id=PREVIOUS_VISIT,
+            test_item="당화혈색소",
+        ),
+    )
+
+    outcome = MatchComparisonTestsUseCase(repository).run(COMPARISON_ID, request())
+
+    assert outcome.response is not None
+    assert [item.test_name for item in outcome.response.items] == ["HBA1C"]
+    assert outcome.response.result_status is ResultStatus.COMPLETE
+
+
+def test_no_selected_test_item_compares_everything() -> None:
+    """검사를 고르지 않았으면 양쪽 전부를 비교한다."""
+    repository = FakeRepository(
+        previous=[
+            candidate("HbA1c", "6.2", "%", PREVIOUS_DOC),
+            candidate("Glucose", "100", "mg/dL", PREVIOUS_DOC),
+        ],
+        current=[
+            candidate("당화혈색소", "6.5", "%", CURRENT_DOC),
+            candidate("혈당", "110", "mg/dL", CURRENT_DOC),
+        ],
+    )
+
+    outcome = MatchComparisonTestsUseCase(repository).run(COMPARISON_ID, request())
+
+    assert outcome.response is not None
+    assert sorted(item.test_name for item in outcome.response.items) == ["GLUCOSE", "HBA1C"]
+
+
+def test_selected_test_item_absent_from_documents_yields_no_items() -> None:
+    """고른 검사가 어느 문서에도 없으면 비교할 것이 없다."""
+    repository = FakeRepository(
+        previous=[candidate("HbA1c", "6.2", "%", PREVIOUS_DOC)],
+        current=[candidate("당화혈색소", "6.5", "%", CURRENT_DOC)],
+        target=ComparisonTarget(
+            comparison_id=COMPARISON_ID,
+            request_id=REQUEST_ID,
+            patient_id=PATIENT_ID,
+            requested_by_user_id=REQUESTER_ID,
+            current_visit_id=CURRENT_VISIT,
+            previous_visit_id=PREVIOUS_VISIT,
+            test_item="Creatinine",
+        ),
+    )
+
+    outcome = MatchComparisonTestsUseCase(repository).run(COMPARISON_ID, request())
+
+    assert outcome.response is not None
+    assert outcome.response.items == []
+    assert outcome.response.result_status is ResultStatus.INSUFFICIENT
+
+
+class SpyOperationRepository:
+    """최초 실행 기록만 지켜보는 가짜 저장소."""
+
+    def __init__(self, *, fail_start: bool = False) -> None:
+        self.started: list[tuple[str, str]] = []
+        self.succeeded: list[ResultStatus] = []
+        self.failed: list[tuple[str, str, bool]] = []
+        self._fail_start = fail_start
+
+    def start_initial(
+        self, *, request_id, patient_id, requested_by_user_id, operation_type, target_id, now
+    ):
+        if self._fail_start:
+            raise RuntimeError("일시적인 연결 끊김")
+        self.started.append((request_id, operation_type.value))
+        return SimpleNamespace(
+            request_id=request_id,
+            execution_no=1,
+            patient_id=patient_id,
+            operation_type=operation_type,
+            target_id=target_id,
+        )
+
+    def mark_succeeded(self, execution, *, result_status, now, **_: object) -> None:
+        self.succeeded.append(result_status)
+
+    def mark_failed(self, execution, *, error_code, failed_step, retryable, now) -> None:
+        self.failed.append((error_code.value, failed_step.value, retryable))
+
+
+def test_first_comparison_leaves_an_execution_row_for_the_common_status_path() -> None:
+    """최초 비교도 공통 작업 이력에 남아야 상태 조회와 재시도가 찾을 수 있다."""
+    repository = FakeRepository(
+        previous=[candidate("HbA1c", "6.2", "%", PREVIOUS_DOC)],
+        current=[candidate("당화혈색소", "6.5", "%", CURRENT_DOC)],
+    )
+    operations = SpyOperationRepository()
+
+    outcome = MatchComparisonTestsUseCase(repository, operations).run(COMPARISON_ID, request())
+
+    assert outcome.response is not None
+    assert operations.started == [(REQUEST_ID, "COMPARISON")]
+    assert operations.succeeded == [ResultStatus.COMPLETE]
+    assert operations.failed == []
+
+
+def test_scope_violation_also_ends_the_execution_as_failed() -> None:
+    """범위 위반으로 끊을 때도 작업 이력을 실패로 끝낸다."""
+    foreign = uuid4()
+    repository = FakeRepository(
+        previous=[candidate("HbA1c", "6.2", "%", PREVIOUS_DOC)],
+        current=[candidate("당화혈색소", "6.5", "%", CURRENT_DOC)],
+        foreign=frozenset({foreign}),
+    )
+    operations = SpyOperationRepository()
+
+    MatchComparisonTestsUseCase(repository, operations).run(COMPARISON_ID, request())
+
+    assert operations.failed == [("ACCESS_DENIED", "ACCESS_VALIDATION", False)]
+    assert operations.succeeded == []
+
+
+def test_comparison_still_runs_when_the_execution_row_cannot_be_written() -> None:
+    """이력을 못 남겨도 비교 결과는 내려줘야 한다. 상태 조회만 못 하는 편이 낫다."""
+    repository = FakeRepository(
+        previous=[candidate("HbA1c", "6.2", "%", PREVIOUS_DOC)],
+        current=[candidate("당화혈색소", "6.5", "%", CURRENT_DOC)],
+    )
+    operations = SpyOperationRepository(fail_start=True)
+
+    outcome = MatchComparisonTestsUseCase(repository, operations).run(COMPARISON_ID, request())
+
+    assert outcome.response is not None
+    assert outcome.response.result_status is ResultStatus.COMPLETE
+    assert operations.succeeded == []
+
+
+def test_use_case_works_without_an_operation_repository() -> None:
+    """이력 저장소를 넘기지 않아도 그대로 동작한다."""
+    repository = FakeRepository(
+        previous=[candidate("HbA1c", "6.2", "%", PREVIOUS_DOC)],
+        current=[candidate("당화혈색소", "6.5", "%", CURRENT_DOC)],
+    )
+
+    outcome = MatchComparisonTestsUseCase(repository).run(COMPARISON_ID, request())
+
+    assert outcome.response is not None

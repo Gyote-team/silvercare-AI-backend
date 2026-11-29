@@ -152,3 +152,36 @@ def test_confidence_below_threshold_is_unmatched() -> None:
     )
     assert match.match_confidence == Decimal("0.92")
     assert MATCH_CONFIDENCE_THRESHOLD == Decimal("0.90")
+
+
+def test_one_current_item_is_never_used_by_two_matches() -> None:
+    """현재 항목 하나가 두 짝에 쓰이면 변화량 하나는 반드시 틀린 값이다.
+
+    정확 일치보다 유사도 매칭이 먼저 돌면, 짧은 이름이 유사도로 집어간 현재 항목을
+    뒤의 정확 일치가 다시 집어간다.
+    """
+    previous = [
+        candidate("custommarkerabcdefghijkl", "1"),
+        candidate("custommarkerabcdefghijklm", "2"),
+    ]
+    current = [candidate("custommarkerabcdefghijklm", "3")]
+
+    matches = match_tests(previous, current)
+
+    used = [match.current.source_item_id for match in matches if match.current is not None]
+    assert len(used) == len(set(used)), "현재 항목 하나가 두 짝에 쓰였다"
+
+
+def test_exact_name_wins_the_current_item_over_a_similar_name() -> None:
+    """같은 현재 항목을 두고 다투면 정확히 같은 이름이 가져간다."""
+    previous = [
+        candidate("custommarkerabcdefghijkl", "1"),
+        candidate("custommarkerabcdefghijklm", "2"),
+    ]
+    current = [candidate("custommarkerabcdefghijklm", "3")]
+
+    matches = {match.test_name: match for match in match_tests(previous, current)}
+
+    assert matches["CUSTOMMARKERABCDEFGHIJKLM"].match_status is MatchStatus.MATCHED
+    assert matches["CUSTOMMARKERABCDEFGHIJKL"].match_status is MatchStatus.UNMATCHED
+    assert matches["CUSTOMMARKERABCDEFGHIJKL"].unmatched_reason is UnmatchedReason.NO_COUNTERPART

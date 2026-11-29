@@ -98,7 +98,9 @@ class SqlAlchemyComparisonRepository:
                 return None
             return ComparisonTarget(
                 comparison_id=row.id,
+                request_id=row.request_id,
                 patient_id=row.patient_id,
+                requested_by_user_id=row.requested_by_user_id,
                 current_visit_id=row.current_visit_id,
                 previous_visit_id=row.previous_visit_id,
                 test_item=row.test_item,

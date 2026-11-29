@@ -16,7 +16,10 @@ class ComparisonTarget:
     """비교 작업 한 건의 대상. 권한은 Spring이 검증하고 여기서 범위를 다시 확인한다."""
 
     comparison_id: UUID
+    # 공통 작업 이력(ai_operation_executions)과 묶는 키다. Spring이 발급한다.
+    request_id: str
     patient_id: UUID
+    requested_by_user_id: UUID
     current_visit_id: UUID
     previous_visit_id: UUID
     test_item: str | None

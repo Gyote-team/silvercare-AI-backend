@@ -16,7 +16,12 @@ from uuid import UUID, uuid4
 from app.application.ports.comparison_repository import (
     ComparisonItemRecord,
     ComparisonRepository,
+    ComparisonTarget,
     StoredCitation,
+)
+from app.application.ports.operation_repository import (
+    OperationExecution,
+    OperationRepository,
 )
 from app.contracts.comparison import (
     CitationPairView,
@@ -34,14 +39,14 @@ from app.domain.comparison.matching import (
     MatchStatus,
     match_tests,
 )
-from app.domain.comparison.normalization import NORMALIZATION_RULE_VERSION
+from app.domain.comparison.normalization import NORMALIZATION_RULE_VERSION, normalize_test_name
 from app.domain.comparison.unit_validation import (
     UNIT_CONVERSION_RULE_VERSION,
     UnitStatus,
     validate_units,
 )
 from app.domain.operation.error_code import AnalysisErrorCode, FailedStep
-from app.domain.operation.status import JobStatus, ResultStatus
+from app.domain.operation.status import JobStatus, OperationType, ResultStatus
 
 logger = logging.getLogger(__name__)
 
@@ -64,8 +69,14 @@ class MatchOutcome:
 class MatchComparisonTestsUseCase:
     """같은 검사끼리 짝을 짓고 단위를 검증해 비교 결과를 저장한다."""
 
-    def __init__(self, repository: ComparisonRepository) -> None:
+    def __init__(
+        self,
+        repository: ComparisonRepository,
+        operation_repository: OperationRepository | None = None,
+    ) -> None:
         self._repository = repository
+        # 최초 실행도 공통 작업 이력에 남겨, 상태 조회와 재시도가 같은 행을 보게 한다.
+        self._operations = operation_repository
 
     def run(self, comparison_id: UUID, request: MatchTestsRequest) -> MatchOutcome:
         """문서 범위를 확인한 뒤 매칭·단위 검증을 실행하고 결과를 저장한다."""
@@ -73,6 +84,7 @@ class MatchComparisonTestsUseCase:
         if target is None:
             return MatchOutcome(rejection=MatchRejection.NOT_FOUND)
 
+        execution = self._start_execution(target)
         current_scope = self._repository.find_lab_candidates(
             target.patient_id, request.current_document_ids
         )
@@ -89,6 +101,12 @@ class MatchComparisonTestsUseCase:
                 retryable=False,
                 now=datetime.now(UTC),
             )
+            self._fail_execution(
+                execution,
+                error_code=AnalysisErrorCode.ACCESS_DENIED,
+                failed_step=FailedStep.ACCESS_VALIDATION,
+                retryable=False,
+            )
             logger.warning(
                 "비교 범위 위반: comparison_id=%s foreign_document_count=%d",
                 comparison_id,
@@ -96,7 +114,11 @@ class MatchComparisonTestsUseCase:
             )
             return MatchOutcome(rejection=MatchRejection.SCOPE_VIOLATION)
 
-        matches = match_tests(list(previous_scope.candidates), list(current_scope.candidates))
+        # 사용자가 검사를 하나 골랐으면 그 검사만 비교한다. 고르지 않은 검사의 단위
+        # 불일치까지 결과의 완성도와 제외 개수에 섞이지 않게 한다.
+        previous_candidates = _select_test(list(previous_scope.candidates), target.test_item)
+        current_candidates = _select_test(list(current_scope.candidates), target.test_item)
+        matches = match_tests(previous_candidates, current_candidates)
         records = tuple(_to_record(match) for match in matches)
         now = datetime.now(UTC)
         citations = self._repository.replace_items(comparison_id, records, now=now)
@@ -111,6 +133,7 @@ class MatchComparisonTestsUseCase:
             excluded_reasons=excluded_reasons,
             now=now,
         )
+        self._succeed_execution(execution, result_status)
         logger.info(
             "비교 매칭 완료: comparison_id=%s items=%d comparable=%d result_status=%s",
             comparison_id,
@@ -132,6 +155,70 @@ class MatchComparisonTestsUseCase:
                 conversion_rule_version=UNIT_CONVERSION_RULE_VERSION,
             )
         )
+    def _start_execution(self, target: ComparisonTarget) -> OperationExecution | None:
+        """최초 실행을 공통 작업 이력에 남긴다. 저장소가 없으면 아무것도 하지 않는다.
+
+        이력 기록이 실패해도 비교 자체는 계속한다. 상태 조회가 안 되는 것보다
+        비교 결과를 못 주는 것이 사용자에게 더 큰 손해다.
+        """
+        if self._operations is None:
+            return None
+        try:
+            return self._operations.start_initial(
+                request_id=target.request_id,
+                patient_id=target.patient_id,
+                requested_by_user_id=target.requested_by_user_id,
+                operation_type=OperationType.COMPARISON,
+                target_id=target.comparison_id,
+                now=datetime.now(UTC),
+            )
+        except Exception:
+            logger.exception(
+                "최초 작업 이력을 남기지 못했다: comparison_id=%s", target.comparison_id
+            )
+            return None
+
+    def _succeed_execution(
+        self, execution: OperationExecution | None, result_status: ResultStatus
+    ) -> None:
+        if self._operations is None or execution is None:
+            return
+        try:
+            self._operations.mark_succeeded(
+                execution, result_status=result_status, now=datetime.now(UTC)
+            )
+        except Exception:
+            logger.exception(
+                "작업 이력을 성공으로 끝내지 못했다: request_id=%s", execution.request_id
+            )
+
+    def _fail_execution(
+        self,
+        execution: OperationExecution | None,
+        *,
+        error_code: AnalysisErrorCode,
+        failed_step: FailedStep,
+        retryable: bool,
+    ) -> None:
+        if self._operations is None or execution is None:
+            return
+        try:
+            self._operations.mark_failed(
+                execution,
+                error_code=error_code,
+                failed_step=failed_step,
+                retryable=retryable,
+                now=datetime.now(UTC),
+            )
+        except Exception:
+            logger.exception(
+                "작업 이력을 실패로 끝내지 못했다: request_id=%s", execution.request_id
+            )
+
+
+
+
+
 
 
 class ComparisonQueryUseCase:
@@ -332,3 +419,22 @@ def _to_citation_view(citation: StoredCitation | None) -> ComparisonCitationView
         page_no=citation.page_no,
         source_text=citation.source_text,
     )
+
+def _select_test(
+    candidates: list[ComparisonCandidate], test_item: str | None
+) -> list[ComparisonCandidate]:
+    """고른 검사의 항목만 남긴다. 고르지 않았으면 전부 그대로 둔다.
+
+    고른 이름도 후보 이름과 같은 규칙으로 표준화해서 맞춘다. 사용자가 "당화혈색소"로
+    골라도 문서에 "HbA1c"로 적혀 있으면 같은 검사로 보아야 한다.
+    """
+    if test_item is None or not test_item.strip():
+        return candidates
+    selected = normalize_test_name(test_item)
+    if selected is None:
+        return candidates
+    return [
+        candidate
+        for candidate in candidates
+        if normalize_test_name(candidate.raw_name) == selected
+    ]
