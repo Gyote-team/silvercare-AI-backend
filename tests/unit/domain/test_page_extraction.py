@@ -237,8 +237,8 @@ def test_box_outside_page_becomes_none(x: int, y: int, width: int, height: int) 
     assert box.to_pixel_box(1240, 1754) is None
 
 
-# 정규화 테스트용 페이지 원문. 참고범위는 물결 구분자와 공백으로 적혀 있다.
-LAB_RAW_TEXT = "혈색소 13.5 g/dL 12.0 ~ 16.0\n백혈구 1,234 /uL 4.0–10.0\n기준 -2.0-2.0"
+# 정규화 테스트용 페이지 원문. 기본 항목의 참고범위(12.0-16.0)가 그대로 적혀 있다.
+LAB_RAW_TEXT = "혈색소 13.5 g/dL 12.0-16.0\n백혈구 1,234 /uL 4.0–10.0\n기준 -2.0-2.0"
 
 
 def normalize(raw_text: str = LAB_RAW_TEXT, **overrides: Any) -> tuple[ExtractedItem, list[str]]:
@@ -263,7 +263,11 @@ def test_lab_value_becomes_number_string(
     normalized_value: str | None, raw_value: str | None, expected: str
 ) -> None:
     """정리한 값이나 원본 값 중 먼저 숫자로 읽히는 것을 숫자 문자열로 저장한다."""
-    item, issues = normalize(normalized_value=normalized_value, raw_value=raw_value)
+    item, issues = normalize(
+        normalized_value=normalized_value,
+        raw_value=raw_value,
+        source_text=f"합성 검사 {raw_value or normalized_value} g/dL",
+    )
 
     assert item.normalized_value == expected
     assert issues == []
@@ -334,9 +338,9 @@ def test_lab_value_with_inequality_in_source_text_is_not_numeric(raw_value: str 
     ("source_text", "reference_range"),
     [
         ("eGFR 85 mL/min ≥60", "≥60"),
-        ("eGFR 85 mL/min ≥ 60", "≥60"),
+        ("eGFR 85 mL/min ≥ 60", "≥ 60"),
         ("eGFR 85 mL/min 60 이상", "60 이상"),
-        ("LDL 110 mg/dL <130", "< 130"),
+        ("LDL 110 mg/dL <130", "<130"),
     ],
 )
 def test_inequality_only_in_reference_range_keeps_number(
@@ -355,6 +359,27 @@ def test_inequality_only_in_reference_range_keeps_number(
     assert item.normalized_value == value
     assert item.reference_range == reference_range
     assert issues == []
+
+
+@pytest.mark.parametrize(
+    ("source_text", "reference_range"),
+    [("eGFR 85 mL/min ≥ 60", "≥60"), ("LDL 110 mg/dL <130", "< 130")],
+)
+def test_reference_range_spaced_differently_empties_value_too(
+    source_text: str, reference_range: str
+) -> None:
+    """참고범위를 원문과 다르게 띄어 적었으면 부등호가 값의 것인지 몰라 값도 비운다."""
+    value = source_text.split()[1]
+    item, issues = normalize(
+        raw_text=source_text,
+        raw_value=value,
+        normalized_value=value,
+        source_text=source_text,
+        reference_range=reference_range,
+    )
+
+    assert (item.normalized_value, item.reference_range) == (None, None)
+    assert issues == ["LAB_VALUE_NOT_NUMERIC", "REFERENCE_RANGE_NOT_IN_SOURCE"]
 
 
 def test_inequality_in_source_without_reference_range_is_not_numeric() -> None:
@@ -391,14 +416,102 @@ def test_reference_range_matching_only_part_of_number_becomes_none(
 @pytest.mark.parametrize(
     ("reference_range", "raw_text"),
     [
-        ("12.0-16.0", "혈색소 13.5 g/dL, 참고범위 12.0-16.0."),
         ("12.0-16.0", "혈색소 13.5 12.0-16.0"),
-        ("< 200", "총콜레스테롤 180 <200"),
-        ("<200", "총콜레스테롤 180 < 200"),
+        ("12.0-16.0", "혈색소 13.5 (12.0-16.0)"),
+        ("12.0-16.0", "혈색소 13.5↑ 12.0-16.0"),
+        ("12.0-16.0", "참고범위: 12.0-16.0"),
+        ("12.0-16.0", "혈색소 12.0-16.0, 정상"),
+        ("4.0-5.6", "HbA1c 5.0 4.0-5.6%"),
+        ("12-16", "12-16(남)"),
+        ("<200", "총콜레스테롤 180 <200"),
+        ("≥60 mL/min/1.73m2", "eGFR 85 ≥60 mL/min/1.73m2"),
+        ("4-10 10³/uL", "백혈구 5 4-10 10³/uL"),
+        ("60 이상 90 미만", "합성 75 60 이상 90 미만"),
+        ("less than or equal to 130", "LDL 110 less than or equal to 130"),
+        ("12-16", "Reference below: 12-16"),
     ],
 )
 def test_reference_range_at_number_boundary_is_kept(reference_range: str, raw_text: str) -> None:
-    """문장 끝 마침표, 앞 수와 공백으로 떨어진 범위, 부등호 뒤 공백 차이는 같은 범위로 본다."""
+    """앞 수와 공백으로 떨어졌거나 괄호·표시·쉼표로 끊긴 범위는 남긴다."""
+    item, issues = normalize(raw_text=raw_text, reference_range=reference_range)
+
+    assert item.reference_range == reference_range
+    assert issues == []
+
+
+@pytest.mark.parametrize(
+    ("reference_range", "raw_text"),
+    [
+        ("12.0-16.0", "혈색소 13.5 g/dL, 참고범위 12.0-16.0."),
+        ("< 200", "총콜레스테롤 180 <200"),
+        ("<200", "총콜레스테롤 180 < 200"),
+        # 음수 부호
+        ("2.0-16.0", "-2.0-16.0"),
+        ("2.0-16.0", "기준 - 2.0-16.0"),
+        ("2.0-16.0", "―2.0-16.0"),
+        ("2.0-16.0", "ㅡ 2.0-16.0"),
+        ("2.0-16.0", "\N{SOFT HYPHEN}2.0-16.0"),
+        ("2.0-16.0", "-\N{ZERO WIDTH SPACE}2.0-16.0"),
+        ("<2", "<-2"),
+        # 다른 수의 일부
+        ("200-3,000", "1,200-3,000"),
+        ("40 미만", "1:40 미만"),
+        ("40 미만", "1 : 40 미만"),
+        ("<3", "<3 000"),
+        ("<103", "<10³"),
+        ("12.0-16", "12.0-16 .5"),
+        ("12-16", "12-16,5"),
+        ("12-16", "12-16, 5"),
+        ("5-16", "12·5-16"),
+        ("12-16", "12-16-20"),
+        ("12~16", "8~12~16"),
+        ("19-9", "CA19-9 35"),
+        # 단위·라벨·둘째 수가 다름
+        ("남 12-16 여 13-17", "남 13-17 여 12-16"),
+        ("<140/90", "<140/80"),
+        ("<140", "<140/80"),
+        ("12-16 mg/dL", "12-16 g/dL"),
+        ("2-3", "02-03"),
+        # 부등호만 떼어 냄
+        ("60", "≥60"),
+        ("130", "130 미만"),
+        ("130", "130 이 상"),
+        ("130", "130 이내"),
+        ("130", "less than 130"),
+        ("130", "Less Than or equal to: 130"),
+        ("12-16", "12-16 이 내원"),
+    ],
+)
+def test_reference_range_not_exactly_in_source_becomes_none(
+    reference_range: str, raw_text: str
+) -> None:
+    """원문에 그대로 없거나 다른 수·부호·부등호에 이어져 있으면 비운다."""
+    item, issues = normalize(raw_text=raw_text, reference_range=reference_range)
+
+    assert item.reference_range is None
+    assert issues == ["REFERENCE_RANGE_NOT_IN_SOURCE"]
+
+
+@pytest.mark.parametrize("reference_range", ["음성", "Negative", "(-)", "이상 없음"])
+def test_reference_range_without_digit_becomes_none(reference_range: str) -> None:
+    """숫자 없는 참고범위는 결과 칸의 글자와 구분할 수 없어 원문에 있어도 비운다."""
+    item, issues = normalize(raw_text=f"요단백 {reference_range}", reference_range=reference_range)
+
+    assert item.reference_range is None
+    assert issues == ["REFERENCE_RANGE_NOT_IN_SOURCE"]
+
+
+@pytest.mark.parametrize(
+    ("reference_range", "raw_text"),
+    [
+        ("12.0~16.0", "혈색소 13.5 １２．０～１６．０"),
+        ("１２．０ ～ １６．０", "혈색소 13.5 12.0 ~ 16.0"),
+        ("12.0 - 16.0", "혈색소 13.5 １２.０　－　１６.０"),
+        ("12.0\N{ZERO WIDTH SPACE}-16.0", "혈색소 13.5 12.0-16.0"),
+    ],
+)
+def test_full_width_reference_range_matches(reference_range: str, raw_text: str) -> None:
+    """전각 숫자·기호는 NFKC로 맞춰 대조한다. 저장값은 VLM이 준 표기 그대로다."""
     item, issues = normalize(raw_text=raw_text, reference_range=reference_range)
 
     assert item.reference_range == reference_range
@@ -413,9 +526,26 @@ def test_reference_range_at_number_boundary_is_kept(reference_range: str, raw_te
         ("12.0-16.0", "혈색소 13.5 １２.０ － １６.０"),
     ],
 )
-def test_full_width_reference_range_matches(reference_range: str, raw_text: str) -> None:
-    """전각 숫자·기호는 NFKC로 맞춰 대조한다. 저장값은 VLM이 준 표기 그대로다."""
+def test_full_width_reference_range_with_other_separator_becomes_none(
+    reference_range: str, raw_text: str
+) -> None:
+    """전각을 맞춘 뒤에도 구분자나 공백이 다르면 원문에 그대로 있는 것이 아니다."""
     item, issues = normalize(raw_text=raw_text, reference_range=reference_range)
+
+    assert item.reference_range is None
+    assert issues == ["REFERENCE_RANGE_NOT_IN_SOURCE"]
+
+
+# 참고범위를 물결과 공백, en 대시, 음수로 적은 페이지 원문.
+SEPARATOR_RAW_TEXT = "혈색소 13.5 g/dL 12.0 ~ 16.0\n백혈구 1,234 /uL 4.0–10.0\n기준 -2.0-2.0"
+
+
+@pytest.mark.parametrize(
+    "reference_range", ["12.0 ~ 16.0", "12.0  ∼\n16.0", "12.0 〜 16.0", "4.0–10.0", "-2.0-2.0"]
+)
+def test_reference_range_in_source_is_kept(reference_range: str) -> None:
+    """물결 종류와 공백 개수만 다른 범위는 VLM이 준 표기 그대로 남긴다."""
+    item, issues = normalize(raw_text=SEPARATOR_RAW_TEXT, reference_range=reference_range)
 
     assert item.reference_range == reference_range
     assert issues == []
@@ -423,14 +553,14 @@ def test_full_width_reference_range_matches(reference_range: str, raw_text: str)
 
 @pytest.mark.parametrize(
     "reference_range",
-    ["12.0-16.0", "12.0 ~ 16.0", "12.0–16.0", "12.0—16.0", "12.0∼16.0", "4.0-10.0", "-2.0~2.0"],
+    ["12.0-16.0", "12.0–16.0", "12.0—16.0", "12.0∼16.0", "4.0-10.0", "-2.0~2.0"],
 )
-def test_reference_range_in_source_is_kept(reference_range: str) -> None:
-    """구분자와 공백을 통일하면 원문에 있는 범위는 VLM이 준 표기 그대로 남긴다."""
-    item, issues = normalize(reference_range=reference_range)
+def test_reference_range_with_other_separator_becomes_none(reference_range: str) -> None:
+    """하이픈은 음수 부호일 수 있어 물결과 같게 보지 않는다. 공백 유무도 원문과 같아야 한다."""
+    item, issues = normalize(raw_text=SEPARATOR_RAW_TEXT, reference_range=reference_range)
 
-    assert item.reference_range == reference_range
-    assert issues == []
+    assert item.reference_range is None
+    assert issues == ["REFERENCE_RANGE_NOT_IN_SOURCE"]
 
 
 @pytest.mark.parametrize("reference_range", ["12.0-17.0", "3.5-5.0", "2.0-16.0x", " "])
@@ -453,9 +583,166 @@ def test_missing_reference_range_is_not_counted() -> None:
 
 def test_reference_range_found_in_source_text_only() -> None:
     """페이지 원문에 빠졌어도 항목 근거 원문에 있으면 남긴다."""
-    item, issues = normalize(raw_text="혈색소", source_text="혈색소 13.5 12.0 ~ 16.0")
+    item, issues = normalize(raw_text="혈색소", source_text="혈색소 13.5 12.0-16.0")
 
     assert item.reference_range == "12.0-16.0"
+    assert issues == []
+
+
+@pytest.mark.parametrize(
+    ("value", "source_text", "reference_range"),
+    [
+        # 값의 숫자가 근거 원문에 그대로 없음
+        ("0.05", "CRP <0.1", "<0.1"),
+        ("2", "BE <-2", "<-2"),
+        ("2", "BE -2", None),
+        ("2", "BE - 2", None),
+        ("234", "WBC 1,234", None),
+        ("1", "HbA1c 5.6", None),
+        ("40", "ANA 1:40", None),
+        ("1", "ANA 1/40", None),
+        ("1", "합성 1e5", None),
+        ("10", "합성 10³", None),
+        ("13", "Hb 13.5", None),
+        ("13", "합성 135", None),
+        ("5", "합성 5-7", None),
+        ("5", "합성 5 - 7", None),
+        ("12", "Hb 13.5 12 ~ 16", "12 ~ 16"),
+        ("0.1", "CRP &lt;0.1", None),
+        ("0.1", "CRP ≲0.1", None),
+        # 띄어 쓰거나 줄이 바뀐 한글 부등호
+        ("0.1", "CRP 0.1 미 만", None),
+        ("0.1", "CRP 0.1 미\n만", None),
+        ("0.1", "CRP 0.1 미\N{SOFT HYPHEN}만", None),
+        ("85", "eGFR 85 이 상", None),
+        ("0.1", "CRP 0.1 이하", None),
+        ("500", "합성 500 초과", None),
+        # 부등호 기호
+        ("85", "eGFR 85 > 60", None),
+        ("0.1", "CRP 0.1 ≤ 0.5", None),
+        ("0.1", "CRP 0.1 ≦ 0.5", None),
+        ("0.1", "CRP 0.1 ≧ 0.5", None),
+        ("0.1", "CRP 0.1 ⩽ 0.5", None),
+        ("0.1", "CRP 0.1 ⩾ 0.5", None),
+        # 참고범위는 마지막 한 곳만 지움
+        ("110", "LDL 110 <130 (권장 <130)", "<130"),
+        ("0.1", "CRP <0.1 mg/dL 참고범위 <0.5", "<0.5"),
+        ("85", "eGFR 85 이상 ≥60", "≥60"),
+        ("75", "합성 75 미만 60 이상 90 미만", "60 이상 90 미만"),
+        ("85", "eGFR 85 이상", "이상"),
+        # 값이 참고범위의 수와 같음
+        ("0.1", "CRP <0.1 mg/dL 참고범위 <0.1", "<0.1"),
+        ("0.1", "CRP 0.1 <0.1", "<0.1"),
+        ("-2", "BE -2 <-2", "<-2"),
+        ("60", "eGFR 60 60 이상", "60 이상"),
+        ("1,000", "Ferritin 1,000 <1,000", "<1,000"),
+        # 값에 붙은 낱말
+        ("0.1", "CRP 0.1 이내", None),
+        ("0.1", "CRP 0.1 mg/dL 이 내", None),
+        ("0.1", "CRP Less Than 0.1", None),
+        ("0.1", "CRP greater than 0.1", None),
+        ("0.1", "CRP more than 0.1", None),
+        ("0.1", "CRP less than or equal to 0.1", None),
+        ("0.1", "CRP less than: 0.1", None),
+        ("0.1", "CRP less than : 0.1", None),
+        ("0.1", "CRP less than or equal to: 0.1", None),
+        ("5", "합성 under 5", None),
+        ("5", "합성 below 5", None),
+        ("5", "합성 above or equal to 5", None),
+        # 조건의 수가 값과 같으면 구분할 수 없어 비운다
+        ("2", "식후 2 이내 혈당 2", None),
+        ("13.5", "Hb 13.5 이 내원일", None),
+    ],
+)
+def test_lab_value_that_may_not_be_exact_becomes_none(
+    value: str, source_text: str, reference_range: str | None
+) -> None:
+    """원문에 그대로 없거나 부등호가 값의 것일 수 있으면 숫자로 저장하지 않는다."""
+    item, issues = normalize(
+        raw_text=f"{source_text} | {reference_range}",
+        raw_value=value,
+        normalized_value=value,
+        source_text=source_text,
+        reference_range=reference_range,
+    )
+
+    assert (item.normalized_value, item.raw_value) == (None, value)
+    assert "LAB_VALUE_NOT_NUMERIC" in issues
+
+
+@pytest.mark.parametrize(
+    ("value", "source_text", "reference_range"),
+    [
+        ("13.5", "혈색소13.5g/dL", None),
+        ("13.5", "Hb:13.5", None),
+        ("13.5", "Hb 13.5(H)", None),
+        ("13.5", "Hb 13.5↑ 12-16", "12-16"),
+        ("6.5", "HbA1c 6.5% 4.0-5.6", "4.0-5.6"),
+        ("5.2", "WBC 5.2x10^3/uL", None),
+        ("5.2", "WBC 5.2 /uL", None),
+        ("-0.3", "BE -0.3", None),
+        ("0.5", "BE 0.5 -2.0-2.0", "-2.0-2.0"),
+        ("2", "BE 2 <-2", "<-2"),
+        ("12", "Hb 12 12-16", "12-16"),
+        ("0.10", "CRP 0.10 <0.1", "<0.1"),
+        ("85", "eGFR\n85\n60\n이상", "60 이상"),
+        ("110", "식후 2시간 이내 혈당 110", None),
+        ("110", "Glucose 110 fasting more than 8 hours", None),
+        ("110", "Glucose 110 above 8 hours fasting", None),
+        ("110", "See below: 110", None),
+        ("5", "Thunder 5", None),
+        ("10", "합성 10 less than 10.5", None),
+        ("110", "LDL 110 130 이내", "130 이내"),
+        ("110", "LDL 110 less than or equal to 130", "less than or equal to 130"),
+    ],
+)
+def test_lab_value_exactly_in_source_is_kept(
+    value: str, source_text: str, reference_range: str | None
+) -> None:
+    """값이 근거 원문에 그대로 있고 부등호가 값의 것이 아니면 숫자로 저장한다."""
+    item, issues = normalize(
+        raw_text=source_text,
+        raw_value=value,
+        normalized_value=value,
+        source_text=source_text,
+        reference_range=reference_range,
+    )
+
+    assert (item.normalized_value, item.reference_range) == (value, reference_range)
+    assert issues == []
+
+
+@pytest.mark.parametrize(
+    ("normalized_value", "raw_value", "expected"),
+    [
+        ("1234", "1,234", "1234"),
+        ("<0.1", "0.1", None),
+        ("0.1", "0.1 이내", None),
+        ("0.1", "less than 0.1", None),
+        ("0.1", "under 0.1", None),
+        ("0.1", "0.1 below normal", "0.1"),
+    ],
+)
+def test_lab_value_checks_both_model_values(
+    normalized_value: str, raw_value: str, expected: str | None
+) -> None:
+    """모델이 준 두 값 중 하나라도 부등호가 있으면 비우고, 쉼표만 다르면 같은 수로 찾는다."""
+    item, issues = normalize(
+        normalized_value=normalized_value,
+        raw_value=raw_value,
+        source_text="합성 1,234 0.1 mg/dL",
+        reference_range=None,
+    )
+
+    assert item.normalized_value == expected
+    assert issues == ([] if expected else ["LAB_VALUE_NOT_NUMERIC"])
+
+
+def test_removed_reference_range_does_not_join_neighbors() -> None:
+    """참고범위를 지운 자리의 앞뒤 글자가 이어져 부등호 낱말이 되지 않는다."""
+    item, issues = normalize(source_text="혈색소 13.5 이 12.0-16.0 상", reference_range="12.0-16.0")
+
+    assert item.normalized_value == "13.5"
     assert issues == []
 
 

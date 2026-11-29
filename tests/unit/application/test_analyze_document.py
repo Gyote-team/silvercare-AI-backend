@@ -424,12 +424,13 @@ def test_fake_extractor_items_are_normalized_in_use_case(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """정규화는 유스케이스에서 하므로, 정규화하지 않는 가짜 추출기로 돌려도 저장 항목이 정리된다."""
-    raw_text = "혈색소 13.5 g/dL 12.0 ~ 16.0"
+    raw_text = "혈색소 13.5 g/dL 12.0-16.0"
+    value = {"raw_value": "13.5", "normalized_value": "13.5", "source_text": "혈색소 13.5 g/dL"}
     items = [
-        lab_item(raw_value="13.5", normalized_value="13.5", reference_range="12.0-16.0"),
+        lab_item(**value, reference_range="12.0-16.0"),
         lab_item(raw_value="<0.1", normalized_value="0.1", source_text="CRP <0.1 mg/dL"),
         lab_item(raw_value="6.5 %", normalized_value="6.5 %"),
-        lab_item(raw_value="13.5", normalized_value="13.5", reference_range="3.5-5.0"),
+        lab_item(**value, reference_range="3.5-5.0"),
         ITEM.model_copy(update={"item_type": ExtractedItemType.MEDICATION, "raw_value": None}),
     ]
     extraction = PageExtraction(

@@ -17,12 +17,32 @@ RAW_VALUE_MAX_LENGTH = 500
 _PLAIN_NUMBER = re.compile(r"-?\d+(?:\.\d+)?", re.ASCII)
 # 천 단위 쉼표가 들어간 수. "1,5"처럼 소수점으로 쓴 쉼표는 여기에 맞지 않아 실패로 센다.
 _THOUSANDS_NUMBER = re.compile(r"-?\d{1,3}(?:,\d{3})+(?:\.\d+)?", re.ASCII)
-# 참고범위 구분자: 물결과 하이픈·대시류. 원문 대조 전에 모두 ~로 바꾼다.
-_RANGE_SEPARATORS = re.compile(r"[~～∼〜\-‐‑–—−－]")
 _WHITESPACE = re.compile(r"\s+")
-_NUMBER_CHAR = re.compile(r"[\d.]", re.ASCII)
-# 검사값 원문의 부등호·범위 표현. NFKC로 전각(＜ ＞)을 반각으로 바꾼 뒤 찾는다.
-_INEQUALITY = re.compile(r"[<>≤≥]|미만|이하|이상|초과")
+_TILDES = re.compile(r"[~∼〜～]")
+# 지수 글자(10³). NFKC가 103으로 바꿔 다른 수가 되므로 앞에 ^를 붙인다.
+_SUPERSCRIPT = re.compile(r"[⁰¹²³⁴⁵⁶⁷⁸⁹]+")
+_SOFT_HYPHEN = "\N{SOFT HYPHEN}"
+_INEQUALITY_WORDS = ("미만", "이하", "이상", "초과")
+# 검사값 원문의 부등호·범위 표현. _has_inequality_mark가 공백을 지운 글에서 찾는다.
+_INEQUALITY = re.compile("[<>≤≥≦≧⩽⩾]|" + "|".join(_INEQUALITY_WORDS))
+# 수 바로 앞에 붙은 영어 부등호. "less than or equal to 0.1", "less than: 0.1"도 본다.
+# "See below: 110"처럼 위아래를 가리키는 말과 구분할 수 없어 콜론은 than 뒤에서만 받는다.
+_ENGLISH_INEQUALITY = (
+    r"(?:(?:less|greater|more) than(?: or equal to)? ?:? ?"
+    r"|(?<![A-Za-z])(?:under|below|above)(?: or equal to)? ?)"
+)
+# 찾은 글자의 앞뒤를 볼 길이. 긴 원문에서 찾을 때마다 전체를 복사하지 않게 자른다.
+_CONTEXT_LENGTH = 60
+_WITHIN = "이 ?내"
+# 모델이 준 값에 든 부등호 낱말. under·below·above는 뒤에 수가 올 때만 부등호다.
+_INEQUALITY_IN_VALUE = re.compile(
+    rf"{_WITHIN}|(?:less|greater|more) than|{_ENGLISH_INEQUALITY}[-.]?\d", re.IGNORECASE
+)
+_ENDS_WITH_ENGLISH_INEQUALITY = re.compile(rf"{_ENGLISH_INEQUALITY}\Z", re.IGNORECASE)
+# 원문에서 찾은 글자의 앞뒤에 있어도 되는 글자. 목록에 없는 기호가 있으면 부호나 다른 수의
+# 일부인지 알 수 없어 찾지 못한 것으로 본다.
+_TEXT_CHAR = re.compile(r"[A-Za-z0-9가-힣μΩ%°]")
+_FLAG_CHARS = "*↑↓▲▼"
 
 # 주민등록번호·외국인등록번호: 앞 6자리, 구분자(없을 수도 있음), 뒤 7자리.
 # 구분자는 공백과 하이픈·대시류(- ‐ ‑ – — − －)를 합쳐 3글자까지다.
@@ -157,16 +177,16 @@ def _normalize_lab_value(item: ExtractedItem, raw_text: str) -> tuple[ExtractedI
     issues: list[str] = []
     # 노션 FC-08-02: normalizedValue는 숫자나 null이다. 숫자가 아닌 글자는 넣지 않는다.
     # 원문이 "<0.1"처럼 범위를 말하면 모델이 "0.1"로 정리했어도 정확한 수가 아니어서 비운다.
-    number = None
-    if not _has_inequality(item):
-        number = next(
-            (
-                parsed
-                for candidate in (item.normalized_value, item.raw_value)
-                if (parsed := _parse_number(candidate)) is not None
-            ),
-            None,
-        )
+    number = next(
+        (
+            parsed
+            for candidate in (item.normalized_value, item.raw_value)
+            if (parsed := _parse_number(candidate)) is not None
+        ),
+        None,
+    )
+    if number is not None and not _is_exact_value(item, number):
+        number = None
     if number is None:
         issues.append("LAB_VALUE_NOT_NUMERIC")
     reference_range = item.reference_range
@@ -182,21 +202,59 @@ def _normalize_lab_value(item: ExtractedItem, raw_text: str) -> tuple[ExtractedI
     return updated, issues
 
 
-def _has_inequality(item: ExtractedItem) -> bool:
-    """raw_value나 근거 원문(source_text)에 부등호·미만·이상 같은 표현이 있는지 본다.
+def _is_exact_value(item: ExtractedItem, number: str) -> bool:
+    """number를 정확한 측정값으로 저장해도 되는지 본다. 구분할 수 없으면 False다.
 
-    페이지 원문 전체는 다른 항목의 표현까지 걸리므로 보지 않는다. 근거 원문에서는 그 항목의
-    참고범위 글자를 먼저 지운다. "eGFR 85 mL/min ≥60"의 "≥60"은 값이 아니라 참고범위다.
-    참고범위를 원문과 다르게 적었으면 지워지지 않아 숫자로 두지 않는다(안전한 쪽).
+    페이지 원문 전체는 다른 항목의 표현까지 걸리므로 보지 않고 근거 원문만 본다.
     """
-    if item.raw_value is not None and _INEQUALITY.search(
-        unicodedata.normalize("NFKC", item.raw_value)
+    values = [value for value in (item.normalized_value, item.raw_value) if value is not None]
+    if any(
+        _has_inequality_mark(value) or _INEQUALITY_IN_VALUE.search(_clean_words(value))
+        for value in values
     ):
-        return True
-    source = _canonical_range(item.source_text)
-    if item.reference_range is not None and (reference := _canonical_range(item.reference_range)):
-        source = source.replace(reference, " ")
-    return bool(_INEQUALITY.search(source))
+        return False
+    # 같은 수를 raw_value가 쉼표로 적었으면 그 글자로도 찾는다("1234"와 "1,234").
+    digits = {number} | {
+        _WHITESPACE.sub("", value) for value in values if _parse_number(value) == number
+    }
+    source = _clean(item.source_text)
+    if source and not any(_find_value(text, source) for text in digits):
+        return False
+    if any(_is_bound_by_word(text, item.source_text) for text in digits):
+        return False
+    reference = _clean(item.reference_range or "")
+    if _has_digit(reference):
+        # 값이 참고범위의 수와 같으면("CRP <0.1"에 값 0.1) 부등호가 값의 것인지 알 수 없다.
+        if _has_inequality_mark(reference) and any(
+            re.search(rf"(?<![\d.\-]){re.escape(text)}(?!\d|\.\d)", reference) for text in digits
+        ):
+            return False
+        # "eGFR 85 ≥60"의 "≥60"은 값이 아니라 참고범위다. 값의 부등호까지 지우지 않게 마지막
+        # 한 곳만 지우고, 앞뒤 글자가 이어져 새 낱말이 되지 않게 다른 글자를 넣는다.
+        # 숫자 없는 참고범위("이상")는 값의 부등호일 수 있어 지우지 않는다.
+        if found := _find_range(reference, source):
+            start = found[-1]
+            source = f"{source[:start]} | {source[start + len(reference) :]}"
+    return not _has_inequality_mark(source)
+
+
+def _has_inequality_mark(text: str) -> bool:
+    """부등호가 있는지 본다. "미 만"처럼 띄어 쓰거나 줄이 바뀐 것도 찾게 공백을 지우고 본다."""
+    return bool(_INEQUALITY.search(_WHITESPACE.sub("", _clean_words(text))))
+
+
+def _is_bound_by_word(digits: str, source_text: str) -> bool:
+    """값의 수에 "이내"나 영어 부등호가 바로 붙어 있는지 본다. 값과 "이내" 사이의 단위는 건너뛴다.
+
+    떨어진 것까지 보면 "식후 2시간 이내 혈당 110"의 110까지 비운다. 조건의 수가 값과 같은
+    "식후 2 이내 혈당 2"는 구분할 수 없어 비운다.
+    """
+    number = re.escape(digits)
+    pattern = (
+        rf"(?<![\d.,]){number}(?!\d|\.\d) ?(?:[A-Za-zμ%][A-Za-z0-9μ%/^.]*)? ?{_WITHIN}"
+        rf"|{_ENGLISH_INEQUALITY}{number}(?!\d|\.\d)"
+    )
+    return bool(re.search(pattern, _clean_words(source_text), re.IGNORECASE))
 
 
 def _parse_number(value: str | None) -> str | None:
@@ -209,38 +267,120 @@ def _parse_number(value: str | None) -> str | None:
 
 
 def _range_in_source(reference_range: str, raw_text: str, source_text: str) -> bool:
-    """구분자와 공백을 통일한 뒤 참고범위가 페이지 원문이나 근거 원문 안에 있는지 본다.
+    """참고범위가 페이지 원문이나 근거 원문에 그대로 있는지 본다. 수나 부등호를 해석하지 않는다.
 
-    "12.0-16.0"과 "12.0 ~ 16.0"을 같은 범위로 본다. 음수의 - 도 ~로 바뀌지만 양쪽에 같은
-    규칙을 쓰므로 대조 결과는 같다. 다른 수의 일부로만 맞으면 불일치다. "2.0-16.0"은
-    "12.0-16.0" 안에 있어도 앞이 숫자라 맞지 않는다.
+    숫자가 없는 참고범위("음성")는 결과 칸의 글자와 구분할 수 없어 원문에 없는 것으로 본다.
     """
-    target = _canonical_range(reference_range)
-    if not target:
+    target = _clean(reference_range)
+    return _has_digit(target) and any(
+        _find_range(target, _clean(text)) for text in (raw_text, source_text)
+    )
+
+
+def _clean(text: str) -> str:
+    """전각을 반각으로, 공백과 물결을 하나로 맞추고 보이지 않는 글자를 지운다.
+
+    하이픈·대시는 음수 부호일 수 있어 바꾸지 않는다. 소프트 하이픈도 같은 이유로 남긴다.
+    """
+    text = unicodedata.normalize("NFKC", _SUPERSCRIPT.sub(r"^\g<0>", text))
+    text = "".join(
+        char for char in text if char == _SOFT_HYPHEN or unicodedata.category(char) != "Cf"
+    )
+    return _WHITESPACE.sub(" ", _TILDES.sub("~", text)).strip()
+
+
+def _clean_words(text: str) -> str:
+    """부등호 낱말을 찾을 글. 낱말 사이에 낀 소프트 하이픈도 지운다."""
+    return _clean(text).replace(_SOFT_HYPHEN, "")
+
+
+def _has_digit(text: str) -> bool:
+    return any(char.isdigit() for char in text)
+
+
+def _find_all(target: str, text: str) -> list[tuple[int, str, str]]:
+    """target이 있는 위치마다 (위치, 앞 글자들, 뒤 글자들)을 반환한다."""
+    found = []
+    for match in re.finditer(rf"(?={re.escape(target)})", text):
+        start, end = match.start(), match.start() + len(target)
+        before = text[max(0, start - _CONTEXT_LENGTH) : start]
+        found.append((start, before, text[end : end + _CONTEXT_LENGTH]))
+    return found
+
+
+def _find_range(target: str, text: str) -> list[int]:
+    """참고범위가 다른 글의 일부가 아닌 채로 있는 위치를 모두 찾는다."""
+    return [
+        start
+        for start, before, after in _find_all(target, text)
+        if _is_open_before(before)
+        # "less than 130"에서 "130"만, "130 이내"에서 "130"만 떼어 내지 않는다.
+        and not _ENDS_WITH_ENGLISH_INEQUALITY.search(before)
+        and _is_open_after_range(after, target[-1].isdigit())
+    ]
+
+
+def _find_value(target: str, text: str) -> list[int]:
+    """측정값의 숫자가 다른 수나 이름의 일부가 아닌 채로 있는 위치를 모두 찾는다."""
+    return [
+        start
+        for start, before, after in _find_all(target, text)
+        # 값 앞에는 한글 이름이 붙을 수 있다("혈색소13.5").
+        if (re.search(r"[가-힣]\Z", before) or _is_open_before(before))
+        and _is_open_after_value(after)
+    ]
+
+
+def _is_open_before(before: str) -> bool:
+    """찾은 글자의 앞이 끊겨 있는지 본다. 공백 너머에 부호·부등호가 있어도 안 된다("- 2.0")."""
+    if not before:
+        return True
+    if before[-1] not in " ([|,:":
         return False
-    # 앞뒤가 숫자이거나, 숫자에 붙은 소수점("12.0"의 ".0")이면 같은 수의 일부다.
-    # 문장 끝 마침표("12.0-16.0.")는 뒤에 숫자가 없어 경계로 본다. 범위가 "<200"처럼 숫자가
-    # 아닌 글자로 시작하거나 끝나면 그쪽은 수가 이어질 수 없어 보지 않는다("180 <200").
-    before = r"(?<!\d)(?<!\d\.)" if _NUMBER_CHAR.match(target[0]) else ""
-    after = r"(?!\d)(?!\.\d)" if _NUMBER_CHAR.match(target[-1]) else ""
-    pattern = re.compile(before + re.escape(target) + after)
-    return any(pattern.search(_canonical_range(text)) for text in (raw_text, source_text))
+    previous = before.rstrip()
+    if previous[-1] in ",:":
+        # "1,200"의 200과 "1 : 40"의 40은 앞의 수에 이어진 것이다.
+        return not _has_digit(previous[:-1].rstrip()[-1:])
+    return previous[-1] in "([|)]" + _FLAG_CHARS or bool(_TEXT_CHAR.match(previous[-1]))
 
 
-def _canonical_range(text: str) -> str:
-    """전각 숫자·기호("１２．０～１６．０")를 반각으로, 구분자를 ~로 맞추고 공백을 지운다.
+def _is_open_after_range(after: str, ends_with_digit: bool) -> bool:
+    rest = after.lstrip()
+    if not rest:
+        return True
+    # "130 미만"에서 "130"만 떼어 내거나 "<3 000"에서 "<3"만 떼어 내지 않는다.
+    if _WHITESPACE.sub("", rest).startswith((*_INEQUALITY_WORDS, "이내")):
+        return False
+    if after[0] != " ":
+        return _is_closing(rest) or rest[0] in "%(["
+    if ends_with_digit and rest[0].isdigit():
+        return False
+    return _is_closing(rest) or rest[0] in "([" + _FLAG_CHARS or bool(_TEXT_CHAR.match(rest[0]))
 
-    숫자와 숫자 사이 공백만 한 칸으로 남긴다. 지우면 "13.5 12.0 ~ 16.0"이 "13.512.0~16.0"으로
-    붙어 숫자 경계를 볼 수 없다.
-    """
-    text = _RANGE_SEPARATORS.sub("~", unicodedata.normalize("NFKC", text))
-    return _WHITESPACE.sub(_keep_gap_between_numbers, text)
+
+def _is_open_after_value(after: str) -> bool:
+    rest = after.lstrip()
+    if not rest or _is_closing(rest):
+        return True
+    # 값 뒤의 단위("13.5g/dL", "1,234 /uL")는 받고 비율·지수("1/40", "1e5")는 받지 않는다.
+    if re.match(r"/ ?[A-Za-zμ가-힣]", rest):
+        return True
+    if after[0] != " ":
+        unit = _TEXT_CHAR.match(rest) and not re.match(r"\d|[eE][+\-]?\d", rest)
+        return bool(unit) or rest[0] in "([↑↓▲▼"
+    # 띄어진 뒤에는 참고범위("<130", "-2.0-2.0")가 올 수 있다. 범위의 상한일 수 있는 대시는
+    # 수에 붙어 있고 그 뒤로 범위가 이어질 때만 받는다.
+    return (
+        bool(_TEXT_CHAR.match(rest))
+        or rest[0] in "([<>≤≥≦≧⩽⩾=" + _FLAG_CHARS
+        or bool(re.match(r"-\d+(?:\.\d+)? ?[~\-] ?-?\d", rest))
+    )
 
 
-def _keep_gap_between_numbers(gap: re.Match[str]) -> str:
-    before = gap.string[gap.start() - 1 : gap.start()]
-    after = gap.string[gap.end() : gap.end() + 1]
-    return " " if _NUMBER_CHAR.fullmatch(before) and _NUMBER_CHAR.fullmatch(after) else ""
+def _is_closing(rest: str) -> bool:
+    if rest[0] == ",":
+        return not _has_digit(rest[1:].lstrip()[:1])
+    return rest[0] in ")]|;"
 
 
 def _normalize_medication(item: ExtractedItem) -> tuple[ExtractedItem, list[str]]:
