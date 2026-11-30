@@ -137,6 +137,17 @@ def test_setup_failure_is_recorded_before_start(
     assert repository.before_start_failures[0].retryable is True
 
 
+def test_storage_setup_failure_is_recorded_before_start(
+    monkeypatch: pytest.MonkeyPatch, repository: FakeRepository
+) -> None:
+    """저장소를 만들다 실패해도 시작 전 실패를 기록한다."""
+    monkeypatch.setattr(document_analysis_task, "create_document_storage", _raise_with_object_key)
+
+    _run(uuid4())
+
+    assert repository.before_start_failures == [document_analysis_task._SETUP_FAILURE]
+
+
 def test_failure_log_has_ids_and_location_but_not_message(
     monkeypatch: pytest.MonkeyPatch,
     repository: FakeRepository,
