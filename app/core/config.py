@@ -3,7 +3,7 @@
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field, SecretStr, model_validator
+from pydantic import Field, SecretStr, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -14,7 +14,15 @@ class Settings(BaseSettings):
 
     database_url: str
     ai_internal_token: SecretStr = Field(min_length=1)
-    storage_local_root: str = Field(min_length=1)
+    # 아래 두 검증기가 storage_type을 읽으므로 storage_local_root, s3_bucket보다 먼저 둔다.
+    storage_type: Literal["local", "s3"] = "local"
+    # local이면 필수다.
+    storage_local_root: str = Field(default="", validate_default=True)
+    # s3이면 필수다.
+    s3_bucket: str = Field(default="", validate_default=True)
+    aws_region: str = "ap-northeast-2"
+    # MinIO 같은 S3 호환 저장소의 주소. 비어 있으면 AWS 기본 주소를 쓴다.
+    s3_endpoint: str | None = None
     llm_provider: str = "openai"
     # 결과 문서 작업이 아닌 VLM 파이프라인도 이 설정을 사용하므로, 실제 호출 시점에만 키를 검증한다.
     llm_api_key: SecretStr | None = None
@@ -68,6 +76,30 @@ class Settings(BaseSettings):
     # 워커가 대기 중인 재시도를 다시 확인하는 주기다. 재시도 API가 즉시 깨우므로
     # 이 주기는 다른 프로세스가 남긴 실행과 기동 전에 쌓인 실행을 위한 것이다.
     operation_retry_poll_interval_seconds: float = 5.0
+
+    # 모델 검증기는 오류 메시지에 다른 설정값까지 찍을 수 있어, 저장소 설정은 필드마다 검증한다.
+    @field_validator("storage_type", "aws_region", "s3_endpoint", mode="before")
+    @classmethod
+    def _blank_to_default(cls, value: object, info: ValidationInfo) -> object:
+        # .env.example을 복사하면 값 없는 줄이 빈 문자열로 들어온다.
+        if isinstance(value, str) and not value.strip():
+            return cls.model_fields[info.field_name].default
+        return value
+
+    @field_validator("storage_local_root")
+    @classmethod
+    def _require_local_root(cls, value: str, info: ValidationInfo) -> str:
+        if info.data.get("storage_type") == "local" and not value:
+            raise ValueError("STORAGE_TYPE=local requires STORAGE_LOCAL_ROOT")
+        return value
+
+    @field_validator("s3_bucket")
+    @classmethod
+    def _require_bucket(cls, value: str, info: ValidationInfo) -> str:
+        value = value.strip()
+        if info.data.get("storage_type") == "s3" and not value:
+            raise ValueError("STORAGE_TYPE=s3 requires S3_BUCKET")
+        return value
 
     @model_validator(mode="after")
     def validate_stt_lease(self):

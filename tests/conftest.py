@@ -16,6 +16,12 @@ def _disable_resume_on_startup(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OPERATION_RETRY_WORKER_ENABLED", "false")
 
 
+@pytest.fixture(autouse=True)
+def _use_local_storage(monkeypatch: pytest.MonkeyPatch) -> None:
+    """.env에 STORAGE_TYPE=s3가 있어도 테스트가 실제 AWS를 부르지 않게 local로 고정한다."""
+    monkeypatch.setenv("STORAGE_TYPE", "local")
+
+
 @pytest.fixture
 def test_settings() -> Settings:
     """외부 키 없이 내부 API 계약만 검증할 수 있는 설정을 만든다."""
