@@ -5,7 +5,8 @@ Spring #12·#17이 업로드·권한·동의·상태·사용자 확정을 소유
 ## 준비와 실행
 
 - Spring `V202610271200__voice_transcriptions.sql`을 먼저 적용한다. AI에서 create_all이나 자동 스키마 변경을 실행하지 않는다.
-- DATABASE_URL과 STORAGE_LOCAL_ROOT는 Spring과 같은 DB·파일을 가리켜야 한다. 컨테이너 환경은 같은 볼륨을 각 서비스에 연결한다.
+- DATABASE_URL과 STORAGE_LOCAL_ROOT는 Spring과 같은 DB·파일을 가리켜야 한다. 컨테이너 환경은 같은 볼륨을 각 서비스에 연결한다. `STORAGE_TYPE=s3`이면 STORAGE_LOCAL_ROOT 대신 Spring과 같은 S3_BUCKET을 쓴다(인증은 README 참고).
+- 원본은 크기와 SHA-256을 확인한 바이트를 임시 파일에 써서 공급자에 보내고, 끝나면 지운다. 지우지 못하면 VOICE_TEMP_NOT_REMOVED를 기록한다. SIGTERM에서도 지우지만 강제 종료(SIGKILL)에서는 OS 임시 폴더에 `voice-`로 시작하는 폴더가 남을 수 있다.
 - STT_API_KEY를 반드시 설정한다. 문서 분석용 OPENAI_API_KEY나 LLM_API_KEY로 대체하지 않는다. 키는 로그·Git에 남기지 않는다.
 - STT_MODEL 기본값은 gpt-transcribe, STT_BASE_URL은 https://api.openai.com/v1이다. STT_TIMEOUT_SECONDS 기본 180초는 별도 프로세스로 강제하는 호출 전체 제한이다. 공급자 SDK 자동 재시도는 꺼 두고 사용자 실패 재시도로 구분한다.
 - `python -m app.workers.voice_worker`를 API 서버와 별도 프로세스로 실행하고 운영 환경에서는 프로세스 관리자로 재시작한다. 작업자 준비 후 Spring VOICE_ENABLED=true를 설정한다.
