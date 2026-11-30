@@ -11,7 +11,7 @@ from app.infrastructure.db.models.base import Base
 
 
 class DocumentModel(Base):
-    """업로드된 문서 한 건. 행은 Spring이 만들고, 여기서는 상태 컬럼만 바꾼다."""
+    """업로드된 문서 한 건. 행은 Spring이 만들고, 여기서는 상태와 문서 종류 컬럼만 바꾼다."""
 
     __tablename__ = "documents"
 
@@ -21,6 +21,7 @@ class DocumentModel(Base):
     visit_id: Mapped[UUID] = mapped_column(Uuid)
     storage_key: Mapped[str] = mapped_column(String(500))
     mime_type: Mapped[str] = mapped_column(String(100))
+    document_type: Mapped[str] = mapped_column(String(30))
     status: Mapped[str] = mapped_column(String(20))
     status_changed_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True, precision=6))
     updated_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True, precision=6))
