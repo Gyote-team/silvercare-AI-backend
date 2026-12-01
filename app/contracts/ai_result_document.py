@@ -35,6 +35,10 @@ class EvidenceSource(BaseModel):
     health_record_id: UUID | None = None
     page_no: int | None = Field(default=None, ge=1)
     source_text: str = Field(min_length=1, max_length=6000)
+    item_type: str | None = Field(
+        default=None,
+        pattern="^(LAB_VALUE|MEDICATION|SCHEDULE|DIAGNOSIS_TEXT|CAUTION|OTHER)$",
+    )
     label: str | None = Field(default=None, max_length=200)
     value: str | None = Field(default=None, max_length=500)
     unit: str | None = Field(default=None, max_length=50)

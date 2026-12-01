@@ -385,3 +385,61 @@ def test_embedding_timeout_is_failed_and_retryable_not_insufficient():
     assert result.error_code == "EMBEDDING_TIMEOUT"
     assert result.retryable is True
     assert result.result_status is None
+
+
+def test_medication_answer_requires_medication_evidence():
+    """복약 안내는 다른 검사 항목이나 일반 지식으로 만들지 않는다."""
+    allowed = uuid4()
+    request = request_with_evidence(allowed).model_copy(
+        update={
+            "question": "복용약을 설명해 주세요",
+            "evidence": [
+                EvidenceSource(
+                    citation_id=allowed,
+                    source_type="EXTRACTED_ITEM",
+                    document_id=uuid4(),
+                    source_text="혈압 수치 120",
+                    item_type="LAB_VALUE",
+                )
+            ],
+        }
+    )
+
+    result = GenerateResultDocumentUseCase(PromptAwareLlm()).generate(request)
+
+    assert result.result_status == "INSUFFICIENT"
+    assert "복용약 원문 근거" in result.user_message
+
+
+def test_unsafe_medication_change_sentence_is_removed_even_when_cited():
+    """인용 ID가 맞더라도 복용 중단 권유는 노출하지 않는다."""
+    allowed = uuid4()
+    request = request_with_evidence(allowed).model_copy(
+        update={
+            "question": "복용약을 설명해 주세요",
+            "evidence": [
+                EvidenceSource(
+                    citation_id=allowed,
+                    source_type="EXTRACTED_ITEM",
+                    document_id=uuid4(),
+                    source_text="아침 식후 1정 복용",
+                    item_type="MEDICATION",
+                )
+            ],
+        }
+    )
+    answer = GeneratedAnswer.model_validate(
+        {
+            "title": "복약 안내",
+            "summary": "아침 식후 1정 복용이라고 적혀 있습니다.",
+            "summary_citation_ids": [allowed],
+            "sections": [{"heading": "복용 방법", "items": [
+                {"kind": "PARAGRAPH", "text": "이 약은 복용을 중단해도 됩니다.", "citation_ids": [allowed]}
+            ]}],
+        }
+    )
+
+    result = GenerateResultDocumentUseCase(FakeLlm(answer)).generate(request)
+
+    assert result.result_status == "PARTIAL"
+    assert "중단" not in result.answer
