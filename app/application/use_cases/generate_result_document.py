@@ -212,9 +212,13 @@ class GenerateResultDocumentUseCase:
         allowed = {source.citation_id for source in request.evidence}
         sections: list[AnswerSection] = []
         sentences: list[AnswerSentence] = []
-        summary_is_valid = bool(answer.summary_citation_ids) and set(
-            answer.summary_citation_ids
-        ).issubset(allowed)
+        summary_is_valid = GenerateResultDocumentUseCase._is_valid_answer_text(
+            answer.summary,
+            answer.summary_citation_ids,
+            allowed,
+            request.evidence,
+            question_type,
+        )
         original_count = 1
         if summary_is_valid:
             sentences.append(
@@ -224,15 +228,12 @@ class GenerateResultDocumentUseCase:
             original_count += len(section.items)
             valid_items = [
                 item for item in section.items
-                if item.citation_ids
-                and set(item.citation_ids).issubset(allowed)
-                and not GenerateResultDocumentUseCase._contains_unsafe_claim(item.text)
-                and (
-                    question_type is not QuestionType.MEDICATION_SUMMARY
-                    or any(
-                        source.citation_id in item.citation_ids and source.item_type == "MEDICATION"
-                        for source in request.evidence
-                    )
+                if GenerateResultDocumentUseCase._is_valid_answer_text(
+                    item.text,
+                    item.citation_ids,
+                    allowed,
+                    request.evidence,
+                    question_type,
                 )
             ]
             if valid_items:
@@ -281,3 +282,21 @@ class GenerateResultDocumentUseCase:
             "정상입니다", "비정상입니다", "진단입니다", "응급실에가",
         )
         return any(phrase in normalized for phrase in blocked_phrases)
+
+    @staticmethod
+    def _is_valid_answer_text(
+        text: str,
+        citation_ids: list,
+        allowed: set,
+        evidence: list[EvidenceSource],
+        question_type: QuestionType,
+    ) -> bool:
+        """요약과 섹션 항목에 동일한 인용·안전 규칙을 적용한다."""
+        if not citation_ids or not set(citation_ids).issubset(allowed):
+            return False
+        if GenerateResultDocumentUseCase._contains_unsafe_claim(text):
+            return False
+        return question_type is not QuestionType.MEDICATION_SUMMARY or any(
+            source.citation_id in citation_ids and source.item_type == "MEDICATION"
+            for source in evidence
+        )
