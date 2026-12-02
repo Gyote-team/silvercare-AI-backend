@@ -33,14 +33,14 @@ def _exit_on_signal(signum: int, frame: object) -> None:
 
 def main() -> None:
     """키가 없는 환경은 시작 시 명확히 실패시키고 원본을 외부 전송하지 않는다."""
+    # 컨테이너 종료 신호를 예외로 바꿔야 finally가 실행돼 임시 음성 파일과 자식 프로세스가 정리된다.
+    signal.signal(signal.SIGTERM, _exit_on_signal)
     settings = get_settings()
     provider = OpenAiSpeechTranscriber(settings)
     use_case = TranscribeVoiceUseCase(
         VoiceJobRepository(get_engine(), settings.stt_lease_seconds), provider,
         create_voice_storage(settings), settings.stt_max_transcript_chars,
     )
-    # 컨테이너 종료 신호를 예외로 바꿔야 finally가 실행돼 임시 음성 파일과 자식 프로세스가 정리된다.
-    signal.signal(signal.SIGTERM, _exit_on_signal)
     logging.basicConfig(level=logging.INFO)
     logger.info("VOICE_WORKER_STARTED lease_seconds=%s", settings.stt_lease_seconds)
     try:
