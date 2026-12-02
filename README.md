@@ -381,6 +381,8 @@ Windows PowerShell 기준입니다. 저장소 루트에서 실행합니다.
 
    원본을 S3에서 읽으려면 `STORAGE_TYPE=s3`와 `S3_BUCKET`을 채웁니다. 이때 `STORAGE_LOCAL_ROOT`는 비워 둘 수 있습니다. `S3_ENDPOINT`는 MinIO 같은 S3 호환 저장소를 쓸 때만 채웁니다.
 
+   `DOCUMENT_MAX_BYTES`는 문서 원본 최대 크기(바이트)입니다. 넘으면 분석이 `OBJECT_FETCH_FAILED`로 실패합니다. 지정하지 않으면 20971520(20MB, Spring 업로드 상한과 같음)입니다.
+
    AWS 인증: 로컬은 `aws configure`로 내 컴퓨터(`~/.aws/credentials`)에 키를 저장하거나, 셸 환경변수 `AWS_ACCESS_KEY_ID`·`AWS_SECRET_ACCESS_KEY`를 씁니다. `.env`에 적은 AWS 키는 boto3가 읽지 않습니다. 배포 서버는 IAM 역할을 씁니다.
 
 5. 서버 실행

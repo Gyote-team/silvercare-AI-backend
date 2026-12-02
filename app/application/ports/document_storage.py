@@ -27,6 +27,14 @@ class OriginalDocumentReadError(Exception):
         self.object_key = object_key
 
 
+class OriginalDocumentTooLargeError(Exception):
+    """원본 파일이 크기 상한을 넘는다. 메시지에는 objectKey만 담는다."""
+
+    def __init__(self, object_key: str) -> None:
+        super().__init__(f"원본 파일이 너무 큽니다: {object_key}")
+        self.object_key = object_key
+
+
 class RenderedPageWriteError(Exception):
     """렌더링 이미지를 쓰지 못했다. 메시지에는 objectKey만 담고 파일 경로는 담지 않는다."""
 
@@ -41,8 +49,8 @@ class OriginalDocumentReader(Protocol):
     def read_original(self, object_key: str) -> bytes:
         """원본 바이트를 반환한다.
 
-        실패하면 DocumentNotFoundError, InvalidObjectKeyError, OriginalDocumentReadError 중
-        하나를 던진다.
+        실패하면 DocumentNotFoundError, InvalidObjectKeyError, OriginalDocumentReadError,
+        OriginalDocumentTooLargeError 중 하나를 던진다.
         """
         ...
 

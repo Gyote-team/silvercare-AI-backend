@@ -15,6 +15,7 @@ from app.application.ports.document_storage import (
     DocumentNotFoundError,
     InvalidObjectKeyError,
     OriginalDocumentReadError,
+    OriginalDocumentTooLargeError,
     RenderedPageWriteError,
 )
 from app.application.ports.page_extractor import (
@@ -586,6 +587,7 @@ def test_every_extraction_error_code_is_mapped() -> None:
         (DocumentNotFoundError(OBJECT_KEY), "DOCUMENT_NOT_FOUND", True),
         (InvalidObjectKeyError(OBJECT_KEY), "INVALID_OBJECT_KEY", False),
         (OriginalDocumentReadError(OBJECT_KEY), "ORIGINAL_READ_FAILED", True),
+        (OriginalDocumentTooLargeError(OBJECT_KEY), "ORIGINAL_TOO_LARGE", False),
     ],
 )
 def test_original_read_failure_marks_failed(

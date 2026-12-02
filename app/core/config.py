@@ -34,6 +34,8 @@ class Settings(BaseSettings):
     llm_reasoning_effort: str = "low"
     document_render_dpi: int = Field(default=150, gt=0)
     document_max_pages: int = Field(default=30, gt=0)
+    # 문서 원본 최대 크기. Spring 업로드 상한(max-file-size: 20MB)과 같다.
+    document_max_bytes: int = Field(default=20 * 1024 * 1024, gt=0)
     document_max_page_side_px: int = Field(default=2048, gt=0)
     document_analysis_stale_minutes: int = Field(default=360, gt=0)
     document_analysis_max_workers: int = Field(default=2, gt=0)

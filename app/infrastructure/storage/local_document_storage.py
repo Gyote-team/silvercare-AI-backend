@@ -8,6 +8,7 @@ from app.application.ports.document_storage import (
     DocumentNotFoundError,
     InvalidObjectKeyError,
     OriginalDocumentReadError,
+    OriginalDocumentTooLargeError,
     RenderedPageWriteError,
 )
 
@@ -18,19 +19,27 @@ class LocalDocumentStorage:
     경로 규칙은 Spring LocalDocumentStorage와 같다.
     """
 
-    def __init__(self, root: str) -> None:
+    def __init__(self, root: str, max_bytes: int) -> None:
         self._root = Path(os.path.abspath(root))
+        self._max_bytes = max_bytes
 
     def read_original(self, object_key: str) -> bytes:
-        """루트 아래 objectKey 파일의 바이트를 반환한다."""
+        """루트 아래 objectKey 파일의 바이트를 반환한다.
+
+        상한보다 크면 상한+1바이트까지만 읽고 거절한다.
+        """
         target = self._resolve_inside_root(object_key)
         if not target.is_file():
             raise DocumentNotFoundError(object_key)
         # OSError 메시지에는 전체 파일 경로가 들어 있으므로 from None으로 끊는다.
         try:
-            return target.read_bytes()
+            with target.open("rb") as original:
+                data = original.read(self._max_bytes + 1)
         except OSError:
             raise OriginalDocumentReadError(object_key) from None
+        if len(data) > self._max_bytes:
+            raise OriginalDocumentTooLargeError(object_key)
+        return data
 
     def write_rendered_page(self, object_key: str, png_bytes: bytes) -> None:
         """루트 아래 objectKey에 PNG를 쓴다. 같은 키가 있으면 덮어쓴다."""

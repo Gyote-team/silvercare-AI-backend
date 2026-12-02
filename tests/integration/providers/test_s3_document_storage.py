@@ -16,6 +16,7 @@ from app.application.ports.document_storage import (
     DocumentNotFoundError,
     InvalidObjectKeyError,
     OriginalDocumentReadError,
+    OriginalDocumentTooLargeError,
     RenderedPageWriteError,
 )
 from app.infrastructure.storage.s3_document_storage import S3DocumentStorage
@@ -23,6 +24,7 @@ from app.infrastructure.storage.s3_document_storage import S3DocumentStorage
 BUCKET = "private-bucket"
 KEY = "documents/1/original.pdf"
 PAGE_KEY = "documents/1/pages/1.png"
+MAX_BYTES = 10
 # 로컬 저장소 테스트의 목록에 절대경로, 드라이브, 역슬래시를 더했다.
 INVALID_KEYS = [
     "../outside.txt",
@@ -68,7 +70,7 @@ def stubber(client: Any) -> Iterator[Stubber]:
 @pytest.fixture
 def storage(client: Any, stubber: Stubber) -> S3DocumentStorage:
     """Stubber를 켠 client의 저장소."""
-    return S3DocumentStorage(client, BUCKET)
+    return S3DocumentStorage(client, BUCKET, MAX_BYTES)
 
 
 def body(data: bytes, length: int | None = None) -> StreamingBody:
@@ -86,7 +88,12 @@ def assert_hidden(error: pytest.ExceptionInfo[Exception], key: str) -> None:
 
 @pytest.mark.parametrize(
     ("object_key", "sent_key"),
-    [(KEY, KEY), ("documents//1/./original.pdf", KEY), ("documents/2/../1/original.pdf", KEY)],
+    [
+        (KEY, KEY),
+        ("documents//1/./original.pdf", KEY),
+        ("documents/2/../1/original.pdf", KEY),
+        ("documents\\1\\original.pdf", KEY),
+    ],
 )
 def test_reads_original_bytes(
     storage: S3DocumentStorage, stubber: Stubber, object_key: str, sent_key: str
@@ -152,7 +159,7 @@ def test_connection_or_credential_error_raises_read_error(
         caplog.at_level(logging.INFO, logger="app"),
         pytest.raises(OriginalDocumentReadError) as error,
     ):
-        S3DocumentStorage(client, BUCKET).read_original(KEY)
+        S3DocumentStorage(client, BUCKET, MAX_BYTES).read_original(KEY)
 
     assert_hidden(error, KEY)
     assert type(failure).__name__ in caplog.text
@@ -169,6 +176,28 @@ def test_truncated_body_raises_read_error(storage: S3DocumentStorage, stubber: S
     assert_hidden(error, KEY)
 
 
+def test_original_at_limit_is_read(storage: S3DocumentStorage, stubber: Stubber) -> None:
+    """상한과 같은 크기의 원본은 그대로 읽는다."""
+    data = b"x" * MAX_BYTES
+    stubber.add_response("get_object", {"Body": body(data), "ContentLength": MAX_BYTES})
+
+    assert storage.read_original(KEY) == data
+
+
+def test_original_over_limit_raises_too_large() -> None:
+    """상한을 넘는 원본은 상한+1바이트까지만 읽고 OriginalDocumentTooLargeError다."""
+    response_body = Mock()
+    response_body.read.return_value = b"x" * (MAX_BYTES + 1)
+    client = Mock()
+    client.get_object.return_value = {"Body": response_body, "ContentLength": 1000}
+
+    with pytest.raises(OriginalDocumentTooLargeError) as error:
+        S3DocumentStorage(client, BUCKET, MAX_BYTES).read_original(KEY)
+
+    assert KEY in str(error.value)
+    response_body.read.assert_called_once_with(MAX_BYTES + 1)
+
+
 @pytest.mark.parametrize("failure", [None, OSError("private")])
 def test_body_is_closed(failure: Exception | None) -> None:
     """읽기에 성공하든 실패하든 본문을 닫아 연결을 돌려준다."""
@@ -177,7 +206,7 @@ def test_body_is_closed(failure: Exception | None) -> None:
     response_body.read.return_value = b"data"
     client = Mock()
     client.get_object.return_value = {"Body": response_body, "ContentLength": 4}
-    storage = S3DocumentStorage(client, BUCKET)
+    storage = S3DocumentStorage(client, BUCKET, MAX_BYTES)
 
     if failure is None:
         assert storage.read_original(KEY) == b"data"
@@ -192,7 +221,7 @@ def test_body_is_closed(failure: Exception | None) -> None:
 def test_invalid_key_is_rejected_without_request(object_key: str) -> None:
     """로컬과 같은 규칙으로 잘못된 키를 거절하고 S3를 부르지 않는다."""
     client = Mock()
-    storage = S3DocumentStorage(client, BUCKET)
+    storage = S3DocumentStorage(client, BUCKET, MAX_BYTES)
 
     with pytest.raises(InvalidObjectKeyError):
         storage.read_original(object_key)
@@ -235,6 +264,6 @@ def test_write_connection_error_raises_write_error(failure: Exception) -> None:
     client.put_object.side_effect = failure
 
     with pytest.raises(RenderedPageWriteError) as error:
-        S3DocumentStorage(client, BUCKET).write_rendered_page(PAGE_KEY, b"png")
+        S3DocumentStorage(client, BUCKET, MAX_BYTES).write_rendered_page(PAGE_KEY, b"png")
 
     assert_hidden(error, PAGE_KEY)

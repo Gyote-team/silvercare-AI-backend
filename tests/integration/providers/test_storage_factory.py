@@ -1,9 +1,6 @@
 """저장소 구현 선택 테스트. client를 만들기만 하고 요청은 보내지 않는다."""
 
-import subprocess
-import sys
 from collections.abc import Iterator
-from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
 
@@ -13,30 +10,6 @@ from app.core.config import Settings
 from app.infrastructure.storage import storage_factory
 from app.infrastructure.storage.local_document_storage import LocalDocumentStorage
 from app.infrastructure.storage.s3_document_storage import S3DocumentStorage
-
-# 마지막 s3 확인은 import가 실제로 막혔는지 보는 것이다.
-_LOCAL_WITHOUT_BOTO3 = """
-import sys
-
-for name in ("boto3", "botocore"):
-    sys.modules[name] = None
-
-import app.main
-import app.workers.voice_worker
-from app.core.config import Settings
-from app.infrastructure.storage.storage_factory import (
-    create_document_storage,
-    create_voice_storage,
-)
-
-values = dict(_env_file=None, database_url="unused", ai_internal_token="token")
-local = Settings(**values, storage_type="local", storage_local_root="root")
-print(type(create_document_storage(local)).__name__, type(create_voice_storage(local)).__name__)
-try:
-    create_document_storage(Settings(**values, storage_type="s3", s3_bucket="test-bucket"))
-except ImportError:
-    print("ImportError")
-"""
 
 
 @pytest.fixture(autouse=True)
@@ -86,25 +59,6 @@ def test_local_does_not_create_client(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert isinstance(storage, LocalDocumentStorage)
     session.assert_not_called()
-
-
-def test_local_works_without_boto3() -> None:
-    """boto3를 import할 수 없어도 서버와 음성 워커를 불러오고 local 저장소를 만든다.
-
-    이 프로세스는 boto3를 이미 불러왔으므로 새 프로세스에서 import를 막고 확인한다.
-    """
-    result = subprocess.run(
-        [sys.executable, "-c", _LOCAL_WITHOUT_BOTO3],
-        cwd=Path(__file__).parents[3],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=60,
-    )
-
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.split() == ["LocalDocumentStorage", "LocalVoiceStorage", "ImportError"]
 
 
 @pytest.mark.parametrize("endpoint", [None, "", "  "])

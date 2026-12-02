@@ -20,6 +20,7 @@ from app.application.ports.document_storage import (
     InvalidObjectKeyError,
     OriginalDocumentReader,
     OriginalDocumentReadError,
+    OriginalDocumentTooLargeError,
     RenderedPageWriteError,
     RenderedPageWriter,
 )
@@ -52,6 +53,8 @@ _STORAGE_FAILURES: dict[type[Exception], tuple[str, bool]] = {
     DocumentNotFoundError: ("DOCUMENT_NOT_FOUND", True),
     InvalidObjectKeyError: ("INVALID_OBJECT_KEY", False),
     OriginalDocumentReadError: ("ORIGINAL_READ_FAILED", True),
+    # 같은 파일을 다시 읽어도 결과가 같으므로 재시도하지 않는다.
+    OriginalDocumentTooLargeError: ("ORIGINAL_TOO_LARGE", False),
     RenderedPageWriteError: ("RENDERED_PAGE_WRITE_FAILED", True),
 }
 
