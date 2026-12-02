@@ -33,7 +33,7 @@ from app.infrastructure.providers.llm.openai_page_extractor import (
     OpenAIPageExtractor,
     create_page_extractor,
 )
-from app.infrastructure.storage.local_document_storage import LocalDocumentStorage
+from app.infrastructure.storage.storage_factory import create_document_storage
 
 logger = logging.getLogger(__name__)
 
@@ -64,8 +64,9 @@ def run_document_analysis(
     inner: OpenAIPageExtractor | None = None
     try:
         settings = get_settings()
-        storage = LocalDocumentStorage(settings.storage_local_root)
         repository = _create_repository(settings)
+        # S3 client를 만들다 실패해도 시작 전 실패를 기록할 수 있게 repository 다음에 만든다.
+        storage = create_document_storage(settings)
         _warn_if_request_differs(repository, document_id, request_id, object_key, mime_type)
         inner = create_page_extractor(settings)
         extractor = RetryingPageExtractor(

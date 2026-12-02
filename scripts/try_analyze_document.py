@@ -1,4 +1,4 @@
-"""문서 하나로 analyze_document를 실제 DB, 로컬 저장소, OpenAI에 한 번 돌려 보는 수동 확인 스크립트.
+"""문서 하나로 analyze_document를 실제 DB, 저장소, OpenAI에 한 번 돌려 보는 수동 확인 스크립트.
 
 자동 테스트에 포함되지 않는다. 실행할 때마다 OpenAI 비용이 들고 DB 상태가 바뀐다.
 저장소 루트에서 실행한다. documentId를 주지 않으면 삭제되지 않은 가장 최근 문서를 고른다.
@@ -24,7 +24,7 @@ from app.infrastructure.db.repositories.document_analysis_repository import (
 )
 from app.infrastructure.db.session import get_session_factory
 from app.infrastructure.providers.llm.openai_page_extractor import create_page_extractor
-from app.infrastructure.storage.local_document_storage import LocalDocumentStorage
+from app.infrastructure.storage.storage_factory import create_document_storage
 
 
 def pick_document_id(session_factory: sessionmaker[Session]) -> UUID:
@@ -54,7 +54,7 @@ def main() -> None:
     settings = get_settings()
     session_factory = get_session_factory()
     document_id = pick_document_id(session_factory)
-    storage = LocalDocumentStorage(settings.storage_local_root)
+    storage = create_document_storage(settings)
     repository = SqlAlchemyDocumentAnalysisRepository(
         session_factory,
         stale_after=timedelta(minutes=settings.document_analysis_stale_minutes),

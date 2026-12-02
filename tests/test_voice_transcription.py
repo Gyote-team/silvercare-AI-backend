@@ -15,6 +15,7 @@ from app.application.ports.voice_job_queue import VoiceJob
 from app.application.use_cases.transcribe_voice import TranscribeVoiceUseCase
 from app.core.config import Settings
 from app.infrastructure.providers.stt.openai_speech_transcriber import OpenAiSpeechTranscriber
+from app.infrastructure.storage.local_voice_storage import LocalVoiceStorage
 
 
 @pytest.fixture
@@ -33,7 +34,7 @@ def test_worker_only_saves_draft(voice, tmp_path):
     jobs, provider = Mock(), Mock()
     jobs.claim.return_value = voice
     provider.transcribe.return_value = "확인 전 초안"
-    worker = TranscribeVoiceUseCase(jobs, provider, str(tmp_path))
+    worker = TranscribeVoiceUseCase(jobs, provider, LocalVoiceStorage(str(tmp_path)))
     assert worker.run_once()
     jobs.complete.assert_called_once_with(voice, "확인 전 초안", None)
 
@@ -43,7 +44,7 @@ def test_worker_rejects_out_of_scope_key(voice, tmp_path, key):
     jobs, provider = Mock(), Mock()
     job = replace(voice, storage_key=key)
     jobs.claim.return_value = job
-    TranscribeVoiceUseCase(jobs, provider, str(tmp_path)).run_once()
+    TranscribeVoiceUseCase(jobs, provider, LocalVoiceStorage(str(tmp_path))).run_once()
     provider.transcribe.assert_not_called()
     jobs.complete.assert_called_once_with(job, None, "AUDIO_INVALID")
 
@@ -51,7 +52,7 @@ def test_worker_rejects_out_of_scope_key(voice, tmp_path, key):
 def test_worker_rejects_changed_original(voice, tmp_path):
     jobs, provider = Mock(), Mock()
     jobs.claim.return_value = replace(voice, content_hash="0" * 64)
-    TranscribeVoiceUseCase(jobs, provider, str(tmp_path)).run_once()
+    TranscribeVoiceUseCase(jobs, provider, LocalVoiceStorage(str(tmp_path))).run_once()
     provider.transcribe.assert_not_called()
     assert jobs.complete.call_args.args[2] == "AUDIO_INVALID"
 
@@ -61,7 +62,7 @@ def test_failure_has_safe_code_not_provider_message(voice, tmp_path, caplog):
     jobs.claim.return_value = voice
     provider.transcribe.side_effect = RuntimeError("private provider content")
     with caplog.at_level("INFO"):
-        TranscribeVoiceUseCase(jobs, provider, str(tmp_path)).run_once()
+        TranscribeVoiceUseCase(jobs, provider, LocalVoiceStorage(str(tmp_path))).run_once()
     jobs.complete.assert_called_once_with(voice, None, "STT_UNAVAILABLE")
     assert str(voice.id) in caplog.text
     assert "STT_UNAVAILABLE" in caplog.text
@@ -71,7 +72,7 @@ def test_failure_has_safe_code_not_provider_message(voice, tmp_path, caplog):
 def test_no_job_does_not_call_provider(tmp_path):
     jobs, provider = Mock(), Mock()
     jobs.claim.return_value = None
-    assert not TranscribeVoiceUseCase(jobs, provider, str(tmp_path)).run_once()
+    assert not TranscribeVoiceUseCase(jobs, provider, LocalVoiceStorage(str(tmp_path))).run_once()
     provider.transcribe.assert_not_called()
 
 
