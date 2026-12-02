@@ -59,6 +59,7 @@ class DocumentAnalysisRepository(Protocol):
         extractions_by_page_no에는 추출에 성공한 페이지만 담는다. 그 페이지는 원문과 함께
         SUCCEEDED(글자가 없으면 원문 없이 SKIPPED)로, 나머지 페이지는 원문 없이 FAILED로 기록한다.
         최신 분석이면 문서의 PENDING 할 일 후보를 취소하고 새 항목에서 만든 후보를 넣는다.
+        최신 분석이고 받은 상태가 READY나 NEEDS_REVIEW면 이 페이지들로 정한 문서 종류도 저장한다.
         분석이 RUNNING이고 started_at이 mark_started에 넘긴 값과 같을 때만 저장한다. 아니면
         다른 실행이 맡은 분석이므로 아무것도 바꾸지 않고 False를 반환한다.
         """

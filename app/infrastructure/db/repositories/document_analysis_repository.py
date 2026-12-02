@@ -1,7 +1,7 @@
 """분석 상태와 추출 결과를 documents, document_analyses, document_pages, extracted_items에 쓴다."""
 
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
@@ -18,6 +18,7 @@ from app.domain.document.document_analysis import (
     DocumentStatus,
 )
 from app.domain.document.document_page import PageOcrStatus, RenderedPage
+from app.domain.document.document_type import decide_document_type
 from app.domain.document.page_extraction import ExtractedItem, PageExtraction
 from app.infrastructure.db.models.action_item import ActionItemModel
 from app.infrastructure.db.models.document import DocumentModel
@@ -33,6 +34,8 @@ logger = logging.getLogger(__name__)
 
 # 재분석으로 취소한 후보의 action_items.cancel_reason.
 _REANALYZED = "REANALYZED"
+# 문서 종류를 저장하는 문서 상태.
+_CLASSIFIED_STATUSES = frozenset({DocumentStatus.READY, DocumentStatus.NEEDS_REVIEW})
 
 _NOT_DELETED = (
     DocumentModel.status != DocumentStatus.DELETED,
@@ -138,11 +141,11 @@ class SqlAlchemyDocumentAnalysisRepository:
         model_version: str | None,
         completed_at: datetime,
     ) -> bool:
-        """추출 항목·할 일 후보 교체, 페이지 원문, 분석과 문서 상태를 한 트랜잭션으로 묶는다.
+        """항목·할 일 후보 교체, 페이지 원문, 문서 종류, 분석·문서 상태를 한 트랜잭션으로 묶는다.
 
         이 실행이 분석을 맡고 있지 않으면(RUNNING이 아니거나 started_at이 다르면) False를 반환한다.
         그사이 더 새로운 분석이 생겼으면 이 분석의 항목과 SUCCEEDED만 기록하고, 문서가 함께 쓰는
-        페이지 원문, 문서 상태, 할 일 후보는 새 분석 것을 지키려고 바꾸지 않는다.
+        페이지 원문, 문서 상태와 종류, 할 일 후보는 새 분석 것을 지키려고 바꾸지 않는다.
         """
         with self._session_factory.begin() as session:
             if not _lock_own_run(session, target, started_at):
@@ -197,6 +200,8 @@ class SqlAlchemyDocumentAnalysisRepository:
                 _replace_candidates(
                     session, target, visit_id, {item_id: item for item_id, _, item in items}
                 )
+                if document_status in _CLASSIFIED_STATUSES:
+                    _save_document_type(session, target, extractions_by_page_no.values())
             _update_analysis(
                 session,
                 target,
@@ -467,6 +472,27 @@ def _replace_candidates(
         target.analysis_id,
         canceled.rowcount,
         len(rows),
+    )
+
+
+def _save_document_type(
+    session: Session, target: AnalysisTarget, pages: Collection[PageExtraction]
+) -> None:
+    # 문서 행을 잠근 뒤에 부른다. 재분석이면 UNKNOWN이어도 새 결과로 덮어쓴다.
+    decision = decide_document_type(pages)
+    session.execute(
+        update(DocumentModel)
+        .where(DocumentModel.id == target.document_id, *_NOT_DELETED)
+        .values(document_type=decision.document_type)
+    )
+    logger.info(
+        "문서 종류 저장: document_id=%s, analysis_id=%s, document_type=%s, confidence=%.2f,"
+        " source=%s",
+        target.document_id,
+        target.analysis_id,
+        decision.document_type,
+        decision.confidence,
+        decision.source,
     )
 
 
