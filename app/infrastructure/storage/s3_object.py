@@ -40,7 +40,11 @@ def read_object(client: Any, bucket: str, key: str, max_bytes: int | None = None
             # 전체를 읽어야 연결이 중간에 끊긴 것을 botocore가 길이로 알아챈다.
             if max_bytes is None or (length is not None and length <= max_bytes):
                 return body.read()
-            return body.read(max_bytes)
+            data = body.read(max_bytes)
+            # 길이가 max_bytes보다 큰 객체인데 덜 읽혔으면 연결이 중간에 끊긴 것이다.
+            if length is not None and len(data) < max_bytes:
+                raise OSError("truncated body")
+            return data
 
 
 def write_object(client: Any, bucket: str, key: str, data: bytes, content_type: str) -> None:
@@ -64,8 +68,9 @@ def _normalize_key(key: str) -> str:
         or normalized.startswith("../")
     ):
         raise S3InvalidKeyError
+    # 역슬래시를 /로 바꿔 검사한 키를 그대로 S3 키로 쓴다.
     # 로컬 저장소가 같은 키로 여는 파일과 같은 객체를 가리키게 한다.
-    return posixpath.normpath(key)
+    return normalized
 
 
 @contextmanager
