@@ -82,6 +82,16 @@ class GenerateResultDocumentUseCase:
                 result_status="INSUFFICIENT",
                 user_message="답변에 사용할 수 있는 의료문서 또는 건강기록 근거를 찾지 못했어요.",
             )
+        if question_type is QuestionType.MEDICATION_SUMMARY and not any(
+            source.item_type == "MEDICATION" for source in enriched.evidence
+        ):
+            return GenerateResultDocumentResponse(
+                request_id=request.request_id,
+                question_type=question_type,
+                blocked=False,
+                result_status="INSUFFICIENT",
+                user_message="선택한 문서에서 복용약 원문 근거를 찾지 못했어요. 처방·복약 내용이 있는 문서를 선택해 주세요.",
+            )
 
         try:
             generated = self._llm_client.generate_grounded_answer(
@@ -202,9 +212,13 @@ class GenerateResultDocumentUseCase:
         allowed = {source.citation_id for source in request.evidence}
         sections: list[AnswerSection] = []
         sentences: list[AnswerSentence] = []
-        summary_is_valid = bool(answer.summary_citation_ids) and set(
-            answer.summary_citation_ids
-        ).issubset(allowed)
+        summary_is_valid = GenerateResultDocumentUseCase._is_valid_answer_text(
+            answer.summary,
+            answer.summary_citation_ids,
+            allowed,
+            request.evidence,
+            question_type,
+        )
         original_count = 1
         if summary_is_valid:
             sentences.append(
@@ -213,9 +227,14 @@ class GenerateResultDocumentUseCase:
         for section in answer.sections:
             original_count += len(section.items)
             valid_items = [
-                item
-                for item in section.items
-                if item.citation_ids and set(item.citation_ids).issubset(allowed)
+                item for item in section.items
+                if GenerateResultDocumentUseCase._is_valid_answer_text(
+                    item.text,
+                    item.citation_ids,
+                    allowed,
+                    request.evidence,
+                    question_type,
+                )
             ]
             if valid_items:
                 sections.append(AnswerSection(heading=section.heading, items=valid_items))
@@ -252,4 +271,32 @@ class GenerateResultDocumentUseCase:
             sentences=sentences,
             sources=used_sources,
             usage=usage,
+        )
+
+    @staticmethod
+    def _contains_unsafe_claim(text: str) -> bool:
+        """모델 출력의 의료 판단·복약 변경 권유를 근거 인용 여부와 별도로 제거한다."""
+        normalized = text.replace(" ", "").lower()
+        blocked_phrases = (
+            "복용을중단", "약을끊", "약을바꿔", "용량을늘", "용량을줄",
+            "정상입니다", "비정상입니다", "진단입니다", "응급실에가",
+        )
+        return any(phrase in normalized for phrase in blocked_phrases)
+
+    @staticmethod
+    def _is_valid_answer_text(
+        text: str,
+        citation_ids: list,
+        allowed: set,
+        evidence: list[EvidenceSource],
+        question_type: QuestionType,
+    ) -> bool:
+        """요약과 섹션 항목에 동일한 인용·안전 규칙을 적용한다."""
+        if not citation_ids or not set(citation_ids).issubset(allowed):
+            return False
+        if GenerateResultDocumentUseCase._contains_unsafe_claim(text):
+            return False
+        return question_type is not QuestionType.MEDICATION_SUMMARY or any(
+            source.citation_id in citation_ids and source.item_type == "MEDICATION"
+            for source in evidence
         )
